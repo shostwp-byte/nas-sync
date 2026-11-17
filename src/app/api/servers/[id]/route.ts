@@ -10,6 +10,7 @@ import {
   isSafeServerLabel,
   validateServerConnectionFields,
 } from '@/lib/engine/safe-names';
+import { parseExcludedUsersJson } from '@/lib/engine/user-filter';
 import { removeDirectoryTreeNonBlocking } from '@/lib/engine/worker-state';
 import {
   MOCK_HOST_KEY_FINGERPRINT,
@@ -125,6 +126,30 @@ export async function PATCH(
       nextCustomExcludes = excludeCheck.normalized;
     }
 
+    const nextGroupName =
+      body.group_name !== undefined
+        ? String(body.group_name || '')
+            .trim()
+            .replace(/[\r\n\0]/g, '')
+            .slice(0, 64)
+        : String(curr.group_name || '');
+    if (nextGroupName) {
+      db.prepare(
+        `INSERT OR IGNORE INTO server_groups (name, color) VALUES (?, 'blue')`
+      ).run(nextGroupName);
+    }
+
+    let nextExcludedUsersJson = String(curr.excluded_users_json || '[]');
+    if (body.excluded_users !== undefined) {
+      nextExcludedUsersJson = JSON.stringify(
+        parseExcludedUsersJson(JSON.stringify(body.excluded_users))
+      );
+    } else if (body.excluded_users_json !== undefined) {
+      nextExcludedUsersJson = JSON.stringify(
+        parseExcludedUsersJson(String(body.excluded_users_json || '[]'))
+      );
+    }
+
     let nextSshKeyPath = '';
     if (rawSshKeyPath) {
       try {
@@ -158,8 +183,8 @@ export async function PATCH(
       db.prepare(
         `UPDATE servers
          SET hostname = ?, ip_address = ?, ssh_port = ?, ssh_user = ?, ssh_key_path = ?,
-             panel_type = ?, assigned_volume_id = ?, bw_limit_kbps = ?, is_mock = ?, notes = ?,
-             custom_excludes = ?,
+             panel_type = ?, group_name = ?, assigned_volume_id = ?, bw_limit_kbps = ?, is_mock = ?, notes = ?,
+             custom_excludes = ?, excluded_users_json = ?,
              backup_mailboxes = ?, backup_cronjobs = ?, backup_vhost_configs = ?,
              host_key_status = ?, host_key_fingerprint = ?, known_host_entry = '',
              host_key_pending_fingerprint = '', host_key_pending_entry = ''
@@ -171,6 +196,7 @@ export async function PATCH(
         nextSshUser,
         nextSshKeyPath,
         nextPanelType,
+        nextGroupName,
         body.assigned_volume_id !== undefined
           ? body.assigned_volume_id
           : curr.assigned_volume_id,
@@ -178,6 +204,7 @@ export async function PATCH(
         nextIsMock,
         body.notes !== undefined ? String(body.notes) : curr.notes,
         nextCustomExcludes,
+        nextExcludedUsersJson,
         nextBackupMailboxes,
         nextBackupCronjobs,
         nextBackupVhostConfigs,
@@ -189,8 +216,8 @@ export async function PATCH(
       db.prepare(
         `UPDATE servers
          SET hostname = ?, ip_address = ?, ssh_port = ?, ssh_user = ?, ssh_key_path = ?,
-             panel_type = ?, assigned_volume_id = ?, bw_limit_kbps = ?, is_mock = ?, notes = ?,
-             custom_excludes = ?,
+             panel_type = ?, group_name = ?, assigned_volume_id = ?, bw_limit_kbps = ?, is_mock = ?, notes = ?,
+             custom_excludes = ?, excluded_users_json = ?,
              backup_mailboxes = ?, backup_cronjobs = ?, backup_vhost_configs = ?
          WHERE id = ?`
       ).run(
@@ -200,6 +227,7 @@ export async function PATCH(
         nextSshUser,
         nextSshKeyPath,
         nextPanelType,
+        nextGroupName,
         body.assigned_volume_id !== undefined
           ? body.assigned_volume_id
           : curr.assigned_volume_id,
@@ -207,6 +235,7 @@ export async function PATCH(
         nextIsMock,
         body.notes !== undefined ? String(body.notes) : curr.notes,
         nextCustomExcludes,
+        nextExcludedUsersJson,
         nextBackupMailboxes,
         nextBackupCronjobs,
         nextBackupVhostConfigs,

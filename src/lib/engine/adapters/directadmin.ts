@@ -21,27 +21,39 @@ export class DirectAdminAdapter implements PanelAdapter {
   async getMysqlAdminCredentials(
     server: ServerRecord
   ): Promise<MysqlAdminCredentials> {
-    // S11 Security Fix: Chỉ lấy username từ mysql.conf, mật khẩu được đọc cục bộ trên VPS qua remoteAuthPrelude
+    // S11 Security Fix: Chỉ lấy username từ mysql.conf (hoặc fallback /root/.my.cnf), mật khẩu được đọc cục bộ trên VPS qua remoteAuthPrelude
     const script = `
       CONF="/usr/local/directadmin/conf/mysql.conf"
-      if [ ! -f "$CONF" ]; then
+      if [ -f "$CONF" ]; then
+        U=$(grep -E '^user=' "$CONF" | head -n1 | cut -d= -f2- | tr -d '\\r\\n ')
+        printf "OK|%s\\n" "\${U:-da_admin}"
+      elif [ -f /root/.my.cnf ]; then
+        U=$(grep -E '^user[[:space:]]*=' /root/.my.cnf | head -n1 | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
+        printf "MYCNF|%s\\n" "\${U:-root}"
+      else
         echo "ERR_NO_CONF"
         exit 1
       fi
-      U=$(grep -E '^user=' "$CONF" | head -n1 | cut -d= -f2-)
-      printf "OK|%s\\n" "$U"
     `;
     const res = await execRemoteSSH(server, script, { zeroImpact: true });
-    if (res.code !== 0 || !res.stdout.startsWith('OK|')) {
+    const firstLine = res.stdout.split(/\r?\n/)[0] || '';
+    if (res.code === 0 && firstLine.startsWith('MYCNF|')) {
+      const user = firstLine.slice('MYCNF|'.length).trim() || 'root';
+      return {
+        user,
+        defaultsFile: '/root/.my.cnf',
+      };
+    }
+    if (res.code !== 0 || !firstLine.startsWith('OK|')) {
       throw new Error(
         `Không đọc được /usr/local/directadmin/conf/mysql.conf trên ${server.hostname}: ${res.stderr}`
       );
     }
-    const user = res.stdout.split('\n')[0]?.slice(3).trim();
+    const user = firstLine.slice(3).trim();
     return {
       user: user || 'da_admin',
       remoteAuthPrelude:
-        'export MYSQL_PWD="$(grep -E \'^passwd=\' /usr/local/directadmin/conf/mysql.conf | head -n1 | cut -d= -f2- | tr -d \'\\r\\n\')"',
+        'export MYSQL_PWD="$(grep -E \'^passwd=\' /usr/local/directadmin/conf/mysql.conf | head -n1 | cut -d= -f2- | tr -d \'\\r\\n\')"; DA_SOCK="$(grep -E \'^socket=\' /usr/local/directadmin/conf/mysql.conf | head -n1 | cut -d= -f2- | tr -d \'\\r\\n \')"; [ -n "$DA_SOCK" ] && [ -S "$DA_SOCK" ] && export MYSQL_UNIX_PORT="$DA_SOCK" || true',
     };
   }
 

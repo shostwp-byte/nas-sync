@@ -1051,6 +1051,11 @@ export default function DashboardPage() {
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                    {srv.group_name && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 shrink-0">
+                        📁 {srv.group_name}
+                      </span>
+                    )}
                     <span
                       className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${getPanelBadgeClass(
                         srv.panel_type

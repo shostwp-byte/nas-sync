@@ -6,6 +6,7 @@ import { requireRole } from '@/lib/auth';
 import { getDb } from '@/lib/db';
 import { validateExcludePatternsInput } from '@/lib/engine/exclude-rules';
 import { validateServerConnectionFields } from '@/lib/engine/safe-names';
+import { parseExcludedUsersJson } from '@/lib/engine/user-filter';
 import { MOCK_HOST_KEY_FINGERPRINT, resolveValidatedSshKeyPath } from '@/lib/ssh';
 
 export async function GET() {
@@ -76,6 +77,16 @@ export async function POST(req: NextRequest) {
       );
     }
     const notes = String(body.notes || '');
+    const groupName = String(body.group_name || '')
+      .trim()
+      .replace(/[\r\n\0]/g, '')
+      .slice(0, 64);
+    const rawExcludedUsers = Array.isArray(body.excluded_users)
+      ? JSON.stringify(body.excluded_users)
+      : String(body.excluded_users_json || '[]');
+    const excludedUsersJson = JSON.stringify(
+      parseExcludedUsersJson(rawExcludedUsers)
+    );
     const rawCustomExcludes =
       body.custom_excludes !== undefined ? String(body.custom_excludes) : '';
     const backupMailboxes = toBitFlag(body.backup_mailboxes, 0);
@@ -147,11 +158,17 @@ export async function POST(req: NextRequest) {
     const initialHostKeyStatus = isMock ? 'VERIFIED' : 'UNPINNED';
     const initialHostKeyFp = isMock ? MOCK_HOST_KEY_FINGERPRINT : '';
 
+    if (groupName) {
+      db.prepare(
+        `INSERT OR IGNORE INTO server_groups (name, color) VALUES (?, 'blue')`
+      ).run(groupName);
+    }
+
     const res = db
       .prepare(
         `INSERT INTO servers
-         (hostname, ip_address, ssh_port, ssh_user, ssh_key_path, panel_type, assigned_volume_id, bw_limit_kbps, status, is_mock, notes, custom_excludes, backup_mailboxes, backup_cronjobs, backup_vhost_configs, host_key_status, host_key_fingerprint)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', ?, ?, ?, ?, ?, ?, ?, ?)`
+         (hostname, ip_address, ssh_port, ssh_user, ssh_key_path, panel_type, group_name, assigned_volume_id, bw_limit_kbps, status, is_mock, notes, custom_excludes, excluded_users_json, backup_mailboxes, backup_cronjobs, backup_vhost_configs, host_key_status, host_key_fingerprint)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         hostname,
@@ -160,11 +177,13 @@ export async function POST(req: NextRequest) {
         sshUser,
         sshKeyPath,
         panelType,
+        groupName,
         assignedVolId,
         bwLimit,
         isMock,
         notes,
         excludeCheck.normalized,
+        excludedUsersJson,
         backupMailboxes,
         backupCronjobs,
         backupVhostConfigs,

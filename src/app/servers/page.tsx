@@ -7,22 +7,31 @@ import {
   CheckCircle2,
   Copy,
   Edit3,
+  FolderKanban,
   KeyRound,
   Play,
   Plus,
   RefreshCw,
-  SearchCode,
   Server,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import { useRealtime } from '@/components/SocketProvider';
+import {
+  groupDomainsIntoSelectableAccounts,
+  isDomainExcludedByUserFilter,
+  parseDiscoveredDomainsCacheJson,
+  parseExcludedUsersJson,
+} from '@/lib/engine/user-filter';
 import { formatDateTime, getPanelBadgeClass } from '@/lib/format';
 import type {
   DiscoveredDomain,
   PanelType,
+  ServerGroupColor,
+  ServerGroupRecord,
   ServerRecord,
   SSHKeyRecord,
   StorageVolume,
@@ -33,6 +42,24 @@ interface ExtendedServer extends ServerRecord {
   snapshots_count?: number;
   last_backup_at?: string | null;
 }
+
+const GROUP_COLOR_CLASSES: Record<ServerGroupColor, string> = {
+  blue: 'bg-blue-500/15 text-blue-300 border-blue-500/35',
+  emerald: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+  amber: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+  violet: 'bg-violet-500/15 text-violet-300 border-violet-500/35',
+  cyan: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35',
+  rose: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+};
+
+const GROUP_COLOR_OPTIONS: Array<{ value: ServerGroupColor; label: string }> = [
+  { value: 'blue', label: 'Xanh dương (Blue)' },
+  { value: 'emerald', label: 'Xanh ngọc (Emerald)' },
+  { value: 'cyan', label: 'Xanh lơ (Cyan)' },
+  { value: 'violet', label: 'Tím (Violet)' },
+  { value: 'amber', label: 'Vàng cam (Amber)' },
+  { value: 'rose', label: 'Đỏ hồng (Rose)' },
+];
 
 const PANEL_OPTIONS: Array<{ value: PanelType; label: string }> = [
   { value: 'DIRECTADMIN', label: 'DirectAdmin' },
@@ -70,10 +97,26 @@ export default function ServersPage() {
   const router = useRouter();
   const { lastUpdateCounter } = useRealtime();
   const [servers, setServers] = useState<ExtendedServer[]>([]);
+  const [serverGroups, setServerGroups] = useState<ServerGroupRecord[]>([]);
   const [volumes, setVolumes] = useState<StorageVolume[]>([]);
   const [sshKeys, setSshKeys] = useState<SSHKeyRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [userRole, setUserRole] = useState<UserRole>('ADMIN');
+
+  // Group Filter & Search State
+  const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>('ALL');
+  const [serverSearchQuery, setServerSearchQuery] = useState('');
+
+  // Server Group Management Modal State
+  const [showGroupModal, setShowGroupModal] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<ServerGroupRecord | null>(
+    null
+  );
+  const [groupFormName, setGroupFormName] = useState('');
+  const [groupFormColor, setGroupFormColor] =
+    useState<ServerGroupColor>('blue');
+  const [groupFormDesc, setGroupFormDesc] = useState('');
+  const [savingGroup, setSavingGroup] = useState(false);
 
   // Server Modal
   const [showServerModal, setShowServerModal] = useState(false);
@@ -85,6 +128,7 @@ export default function ServersPage() {
     ssh_user: 'root',
     ssh_key_path: '',
     panel_type: 'DIRECTADMIN' as PanelType,
+    group_name: '',
     assigned_volume_id: '' as string | number,
     bw_limit_kbps: 25600,
     is_mock: false,
@@ -102,7 +146,7 @@ export default function ServersPage() {
   const [generatingKey, setGeneratingKey] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
-  // Discovery Test Modal
+  // Discovery Test & User Selection Modal
   const [testingServer, setTestingServer] = useState<ExtendedServer | null>(null);
   const [testLoading, setTestLoading] = useState(false);
   const [testResult, setTestResult] = useState<{
@@ -111,6 +155,12 @@ export default function ServersPage() {
     ssh?: { osInfo?: string; uptime?: string; latencyMs: number };
     domains?: DiscoveredDomain[];
   } | null>(null);
+  const [excludedUsersDraft, setExcludedUsersDraft] = useState<string[]>([]);
+  const [userFilterSearch, setUserFilterSearch] = useState('');
+  const [savingUserFilter, setSavingUserFilter] = useState(false);
+  const [userFilterSavedMsg, setUserFilterSavedMsg] = useState<string | null>(
+    null
+  );
 
   // SSH Host Key TOFU Pinning State
   const [hostKeyBusyId, setHostKeyBusyId] = useState<number | null>(null);
@@ -121,12 +171,14 @@ export default function ServersPage() {
 
   const loadData = useCallback(async () => {
     try {
-      const [sRes, vRes, kRes] = await Promise.all([
+      const [sRes, gRes, vRes, kRes] = await Promise.all([
         fetch('/api/servers'),
+        fetch('/api/server-groups'),
         fetch('/api/volumes?refresh=0'),
         fetch('/api/ssh-keys'),
       ]);
       if (sRes.ok) setServers((await sRes.json()).servers || []);
+      if (gRes.ok) setServerGroups((await gRes.json()).groups || []);
       if (vRes.ok) setVolumes((await vRes.json()).volumes || []);
       if (kRes.ok) setSshKeys((await kRes.json()).keys || []);
     } finally {
@@ -162,6 +214,10 @@ export default function ServersPage() {
       ssh_user: 'root',
       ssh_key_path: sshKeys[0]?.private_key_path || '',
       panel_type: 'DIRECTADMIN',
+      group_name:
+        selectedGroupFilter !== 'ALL' && selectedGroupFilter !== 'UNGROUPED'
+          ? selectedGroupFilter
+          : '',
       assigned_volume_id: volumes[0]?.id || '',
       bw_limit_kbps: 25600,
       is_mock: false,
@@ -183,6 +239,7 @@ export default function ServersPage() {
       ssh_user: srv.ssh_user,
       ssh_key_path: srv.ssh_key_path || '',
       panel_type: srv.panel_type,
+      group_name: srv.group_name || '',
       assigned_volume_id: srv.assigned_volume_id || '',
       bw_limit_kbps: srv.bw_limit_kbps,
       is_mock: srv.is_mock === 1,
@@ -207,6 +264,7 @@ export default function ServersPage() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...form,
+        group_name: form.group_name.trim(),
         assigned_volume_id: form.assigned_volume_id
           ? Number(form.assigned_volume_id)
           : null,
@@ -235,8 +293,33 @@ export default function ServersPage() {
     await loadData();
   };
 
-  const handleTestDiscovery = async (srv: ExtendedServer) => {
+  const handleTestDiscovery = async (
+    srv: ExtendedServer,
+    preferCacheFirst = false
+  ) => {
     setTestingServer(srv);
+    setUserFilterSearch('');
+    setUserFilterSavedMsg(null);
+    const currentExcluded = parseExcludedUsersJson(srv.excluded_users_json);
+    setExcludedUsersDraft(currentExcluded);
+
+    const cachedDomains = parseDiscoveredDomainsCacheJson(
+      srv.discovered_users_cache_json
+    );
+    if (preferCacheFirst && cachedDomains.length > 0) {
+      setTestLoading(false);
+      setTestResult({
+        ok: true,
+        ssh: {
+          osInfo: 'Bộ nhớ đệm đã quét gần nhất',
+          uptime: 'Nhấn "Quét lại từ VPS" để làm mới',
+          latencyMs: 0,
+        },
+        domains: cachedDomains,
+      });
+      return;
+    }
+
     setTestLoading(true);
     setTestResult(null);
     try {
@@ -245,10 +328,118 @@ export default function ServersPage() {
       });
       const json = await resp.json();
       setTestResult(json);
+      if (Array.isArray(json.excluded_users)) {
+        setExcludedUsersDraft(json.excluded_users);
+      }
     } finally {
       setTestLoading(false);
       await loadData();
     }
+  };
+
+  const handleSaveUserFilter = async () => {
+    if (!testingServer) return;
+    setSavingUserFilter(true);
+    setUserFilterSavedMsg(null);
+    try {
+      const resp = await fetch(`/api/servers/${testingServer.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          excluded_users: excludedUsersDraft,
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok) {
+        alert(json.error || 'Không thể lưu cấu hình lọc User sao lưu.');
+        return;
+      }
+      setUserFilterSavedMsg(
+        '✅ Đã lưu danh sách User sẽ sao lưu cho máy chủ này!'
+      );
+      await loadData();
+    } finally {
+      setSavingUserFilter(false);
+    }
+  };
+
+  const handleSaveGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!groupFormName.trim()) return;
+    setSavingGroup(true);
+    try {
+      const resp = await fetch('/api/server-groups', {
+        method: editingGroup ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: editingGroup?.id,
+          name: groupFormName.trim(),
+          color: groupFormColor,
+          description: groupFormDesc.trim(),
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok) {
+        alert(json.error || 'Không thể lưu nhóm máy chủ.');
+        return;
+      }
+      if (
+        editingGroup &&
+        selectedGroupFilter === editingGroup.name &&
+        editingGroup.name !== groupFormName.trim()
+      ) {
+        setSelectedGroupFilter(groupFormName.trim());
+      }
+      setEditingGroup(null);
+      setGroupFormName('');
+      setGroupFormColor('blue');
+      setGroupFormDesc('');
+      await loadData();
+    } finally {
+      setSavingGroup(false);
+    }
+  };
+
+  const handleDeleteGroup = async (g: ServerGroupRecord) => {
+    if (
+      !confirm(
+        `Xóa nhóm "${g.name}"? Các máy chủ trong nhóm sẽ được chuyển về "Chưa phân nhóm" (không xóa máy chủ).`
+      )
+    )
+      return;
+    const resp = await fetch(`/api/server-groups?id=${g.id}`, {
+      method: 'DELETE',
+    });
+    if (resp.ok) {
+      if (selectedGroupFilter === g.name) {
+        setSelectedGroupFilter('ALL');
+      }
+      await loadData();
+    }
+  };
+
+  const handleBatchBackupGroup = async (groupServers: ExtendedServer[]) => {
+    const eligible = groupServers.filter(
+      (s) => s.host_key_status !== 'MISMATCH' && s.status !== 'BACKUP_RUNNING'
+    );
+    if (eligible.length === 0) {
+      alert('Không có máy chủ hợp lệ hoặc tất cả máy chủ trong nhóm đang chạy sao lưu.');
+      return;
+    }
+    if (
+      !confirm(
+        `Kích hoạt sao lưu đồng loạt cho ${eligible.length} máy chủ trong nhóm hiện tại?`
+      )
+    )
+      return;
+    for (const srv of eligible) {
+      await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serverId: srv.id, verifyDb: true }),
+      });
+    }
+    router.push('/jobs');
   };
 
   const handleStartBackup = async (srv: ExtendedServer) => {
@@ -515,9 +706,90 @@ export default function ServersPage() {
     );
   };
 
+  const getGroupBadgeClass = (groupName?: string) => {
+    const clean = (groupName || '').trim();
+    const found = serverGroups.find(
+      (g) => g.name.toLowerCase() === clean.toLowerCase()
+    );
+    const color: ServerGroupColor = found?.color || 'blue';
+    return GROUP_COLOR_CLASSES[color] || GROUP_COLOR_CLASSES.blue;
+  };
+
+  const renderUserFilterSummary = (srv: ExtendedServer) => {
+    const excluded = parseExcludedUsersJson(srv.excluded_users_json);
+    const cached = parseDiscoveredDomainsCacheJson(
+      srv.discovered_users_cache_json
+    );
+    const accounts = groupDomainsIntoSelectableAccounts(cached, srv.panel_type);
+    const totalAcc = accounts.length;
+    const excludedCount = excluded.length;
+
+    if (excludedCount === 0 && totalAcc === 0) {
+      return null;
+    }
+
+    if (excludedCount === 0) {
+      return (
+        <span
+          title="Sao lưu toàn bộ User / Tài khoản trên máy chủ này"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-medium whitespace-nowrap"
+        >
+          👥 {totalAcc}/{totalAcc} User
+        </span>
+      );
+    }
+
+    const activeAccCount =
+      totalAcc > 0
+        ? accounts.filter(
+            (a) =>
+              !excluded.some(
+                (ex) => ex.toLowerCase() === a.key.toLowerCase()
+              )
+          ).length
+        : null;
+
+    return (
+      <span
+        title={`Đang bỏ qua ${excludedCount} User: ${excluded.join(', ')}`}
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35 text-[10px] font-medium whitespace-nowrap"
+      >
+        👥{' '}
+        {activeAccCount !== null
+          ? `Backup ${activeAccCount}/${totalAcc} User`
+          : `Bỏ qua ${excludedCount} User`}
+      </span>
+    );
+  };
+
   const mismatchServers = servers.filter(
     (s) => s.host_key_status === 'MISMATCH'
   );
+
+  const ungroupedCount = servers.filter(
+    (s) => !(s.group_name || '').trim()
+  ).length;
+
+  const filteredServers = servers.filter((srv) => {
+    const grp = (srv.group_name || '').trim();
+    if (selectedGroupFilter === 'UNGROUPED' && grp !== '') return false;
+    if (
+      selectedGroupFilter !== 'ALL' &&
+      selectedGroupFilter !== 'UNGROUPED' &&
+      grp.toLowerCase() !== selectedGroupFilter.toLowerCase()
+    ) {
+      return false;
+    }
+
+    const q = serverSearchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      srv.hostname.toLowerCase().includes(q) ||
+      srv.ip_address.toLowerCase().includes(q) ||
+      grp.toLowerCase().includes(q) ||
+      (srv.notes || '').toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="space-y-6">
@@ -528,7 +800,7 @@ export default function ServersPage() {
             <span>Quản lý Máy chủ VPS Đa Control Panel</span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Kết nối Agentless Pull qua SSH Root, tự động đọc cấu hình DirectAdmin, cPanel, Plesk, aaPanel, CyberPanel, HestiaCP, CloudPanel với Zero-Impact (nice/ionice).
+            Kết nối Agentless Pull qua SSH Root, phân nhóm máy chủ và chọn lọc User sao lưu linh hoạt với Zero-Impact (nice/ionice).
           </p>
         </div>
 
@@ -543,6 +815,20 @@ export default function ServersPage() {
           </button>
           {userRole === 'ADMIN' && (
             <>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingGroup(null);
+                  setGroupFormName('');
+                  setGroupFormColor('blue');
+                  setGroupFormDesc('');
+                  setShowGroupModal(true);
+                }}
+                className="flex-1 sm:flex-initial justify-center whitespace-nowrap min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 transition-colors"
+              >
+                <FolderKanban className="w-4 h-4 text-cyan-400 shrink-0" />
+                Quản lý Nhóm ({serverGroups.length})
+              </button>
               <button
                 type="button"
                 onClick={() => setShowKeyModal(true)}
@@ -561,6 +847,89 @@ export default function ServersPage() {
               </button>
             </>
           )}
+        </div>
+      </div>
+
+      {/* Group Filter Tabs & Search Bar */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 sm:p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setSelectedGroupFilter('ALL')}
+              className={`px-3 py-1.5 rounded-lg border font-medium transition-colors ${
+                selectedGroupFilter === 'ALL'
+                  ? 'bg-blue-600 text-white border-blue-500'
+                  : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700'
+              }`}
+            >
+              Tất cả ({servers.length})
+            </button>
+            {serverGroups.map((g) => {
+              const active =
+                selectedGroupFilter.toLowerCase() === g.name.toLowerCase();
+              const count = servers.filter(
+                (s) =>
+                  (s.group_name || '').trim().toLowerCase() ===
+                  g.name.toLowerCase()
+              ).length;
+              return (
+                <button
+                  key={g.id}
+                  type="button"
+                  onClick={() => setSelectedGroupFilter(g.name)}
+                  className={`px-3 py-1.5 rounded-lg border font-medium inline-flex items-center gap-1.5 transition-colors ${
+                    active
+                      ? 'bg-blue-600 text-white border-blue-500'
+                      : `${
+                          GROUP_COLOR_CLASSES[g.color] ||
+                          GROUP_COLOR_CLASSES.blue
+                        } hover:opacity-90`
+                  }`}
+                >
+                  <span>📁 {g.name}</span>
+                  <span className="opacity-80 font-mono text-[11px]">
+                    ({count})
+                  </span>
+                </button>
+              );
+            })}
+            {ungroupedCount > 0 && serverGroups.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedGroupFilter('UNGROUPED')}
+                className={`px-3 py-1.5 rounded-lg border font-medium transition-colors ${
+                  selectedGroupFilter === 'UNGROUPED'
+                    ? 'bg-blue-600 text-white border-blue-500'
+                    : 'bg-slate-950 text-slate-400 border-slate-800 hover:border-slate-700'
+                }`}
+              >
+                Chưa phân nhóm ({ungroupedCount})
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {userRole !== 'VIEWER' &&
+              selectedGroupFilter !== 'ALL' &&
+              filteredServers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleBatchBackupGroup(filteredServers)}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                  <span>Sao lưu cả nhóm ({filteredServers.length})</span>
+                </button>
+              )}
+            <input
+              type="text"
+              value={serverSearchQuery}
+              onChange={(e) => setServerSearchQuery(e.target.value)}
+              placeholder="Tìm Hostname, IP, Nhóm..."
+              className="w-full sm:w-56 min-h-[36px] bg-slate-950 border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-1.5 text-xs text-white outline-none"
+            />
+          </div>
         </div>
       </div>
 
@@ -615,13 +984,13 @@ export default function ServersPage() {
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500">
             Đang tải danh sách máy chủ...
           </div>
-        ) : servers.length === 0 ? (
+        ) : filteredServers.length === 0 ? (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500">
-            Chưa có máy chủ VPS nào. Hãy nhấn &quot;Thêm Máy chủ VPS&quot; để bắt đầu.
+            Không có máy chủ VPS nào khớp bộ lọc hiện tại.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            {servers.map((srv) => (
+            {filteredServers.map((srv) => (
               <div
                 key={srv.id}
                 className={`bg-slate-900 border rounded-2xl p-4 space-y-3.5 flex flex-col justify-between ${
@@ -658,6 +1027,15 @@ export default function ServersPage() {
                             ? 'ĐANG SAO LƯU'
                             : srv.status}
                         </span>
+                        {srv.group_name && (
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${getGroupBadgeClass(
+                              srv.group_name
+                            )}`}
+                          >
+                            📁 {srv.group_name}
+                          </span>
+                        )}
                         {srv.is_mock === 1 && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
                             Demo Mode
@@ -666,6 +1044,9 @@ export default function ServersPage() {
                       </div>
                       <div className="font-bold text-sm text-white break-all">
                         {srv.hostname}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                        {renderUserFilterSummary(srv)}
                       </div>
                       {renderExtendedHostingBadges(srv)}
                     </div>
@@ -743,11 +1124,11 @@ export default function ServersPage() {
                     <>
                       <button
                         type="button"
-                        onClick={() => void handleTestDiscovery(srv)}
+                        onClick={() => void handleTestDiscovery(srv, true)}
                         className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 transition-colors"
                       >
-                        <SearchCode className="w-3.5 h-3.5 shrink-0" />
-                        Quét thử
+                        <Users className="w-3.5 h-3.5 shrink-0" />
+                        Chọn User / Quét
                       </button>
                       <button
                         type="button"
@@ -795,11 +1176,11 @@ export default function ServersPage() {
       {/* Desktop Servers Table (>= lg) */}
       <div className="hidden lg:block bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[920px] text-left text-xs">
+          <table className="w-full min-w-[960px] text-left text-xs">
             <thead>
               <tr className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
-                <th className="p-4 font-medium">Máy chủ Hostname / IP</th>
-                <th className="p-4 font-medium">Control Panel</th>
+                <th className="p-4 font-medium">Máy chủ Hostname / Nhóm</th>
+                <th className="p-4 font-medium">Control Panel &amp; User Backup</th>
                 <th className="p-4 font-medium">Phân vùng Đang lưu</th>
                 <th className="p-4 font-medium">Giới hạn Băng thông</th>
                 <th className="p-4 font-medium">Snapshots / Lần cuối</th>
@@ -813,14 +1194,14 @@ export default function ServersPage() {
                     Đang tải danh sách máy chủ...
                   </td>
                 </tr>
-              ) : servers.length === 0 ? (
+              ) : filteredServers.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="p-8 text-center text-slate-500">
-                    Chưa có máy chủ VPS nào. Hãy nhấn &quot;Thêm Máy chủ VPS&quot; để bắt đầu.
+                    Không có máy chủ VPS nào khớp bộ lọc hiện tại.
                   </td>
                 </tr>
               ) : (
-                servers.map((srv) => (
+                filteredServers.map((srv) => (
                   <tr
                     key={srv.id}
                     className={
@@ -830,7 +1211,7 @@ export default function ServersPage() {
                     }
                   >
                     <td className="p-4 align-top">
-                      <div className="font-semibold text-sm text-white flex items-center gap-2">
+                      <div className="font-semibold text-sm text-white flex flex-wrap items-center gap-2">
                         <span
                           className={`w-2 h-2 rounded-full shrink-0 ${
                             srv.status === 'ONLINE'
@@ -841,6 +1222,15 @@ export default function ServersPage() {
                           }`}
                         />
                         <span>{srv.hostname}</span>
+                        {srv.group_name && (
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded border font-medium ${getGroupBadgeClass(
+                              srv.group_name
+                            )}`}
+                          >
+                            📁 {srv.group_name}
+                          </span>
+                        )}
                         {srv.is_mock === 1 && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
                             Demo Mode
@@ -854,14 +1244,17 @@ export default function ServersPage() {
                     </td>
 
                     <td className="p-4 align-top">
-                      <span
-                        title={PANEL_LABELS[srv.panel_type] || srv.panel_type}
-                        className={`inline-block px-2.5 py-1 rounded-md border font-semibold text-[11px] ${getPanelBadgeClass(
-                          srv.panel_type
-                        )}`}
-                      >
-                        {PANEL_LABELS[srv.panel_type] || srv.panel_type}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          title={PANEL_LABELS[srv.panel_type] || srv.panel_type}
+                          className={`inline-block px-2.5 py-1 rounded-md border font-semibold text-[11px] ${getPanelBadgeClass(
+                            srv.panel_type
+                          )}`}
+                        >
+                          {PANEL_LABELS[srv.panel_type] || srv.panel_type}
+                        </span>
+                        {renderUserFilterSummary(srv)}
+                      </div>
                       {renderExtendedHostingBadges(srv)}
                     </td>
 
@@ -899,12 +1292,12 @@ export default function ServersPage() {
                           <>
                             <button
                               type="button"
-                              onClick={() => void handleTestDiscovery(srv)}
-                              title="Kiểm tra kết nối SSH & Quét thử danh sách Domain/DB"
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700"
+                              onClick={() => void handleTestDiscovery(srv, true)}
+                              title="Kiểm tra kết nối SSH, Quét Domain & Tick chọn User sao lưu"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 whitespace-nowrap"
                             >
-                              <SearchCode className="w-3.5 h-3.5" />
-                              Quét thử
+                              <Users className="w-3.5 h-3.5" />
+                              Chọn User / Quét
                             </button>
                             <button
                               type="button"
@@ -915,7 +1308,7 @@ export default function ServersPage() {
                                   ? 'Đã chặn sao lưu do lệch khóa SSH TOFU — Vui lòng xác nhận Host Key mới trước'
                                   : undefined
                               }
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 font-medium disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 font-medium disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
                             >
                               <Play className="w-3.5 h-3.5 fill-current" />
                               Backup ngay
@@ -1095,24 +1488,48 @@ export default function ServersPage() {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-slate-300 mb-1 font-medium">
-                  Phân vùng lưu trữ NAS chỉ định
-                </label>
-                <select
-                  value={form.assigned_volume_id}
-                  onChange={(e) =>
-                    setForm({ ...form, assigned_volume_id: e.target.value })
-                  }
-                  className="w-full min-h-[42px] bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white"
-                >
-                  <option value="">Tự động gán Volume ACTIVE ưu tiên cao nhất</option>
-                  {volumes.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.name} ({v.mount_path}) — {v.status}
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-slate-300 mb-1 font-medium">
+                    Nhóm Máy chủ (Tùy chọn)
+                  </label>
+                  <input
+                    list="server-groups-list"
+                    value={form.group_name}
+                    onChange={(e) =>
+                      setForm({ ...form, group_name: e.target.value })
+                    }
+                    placeholder="VD: Cụm Hosting VN, Khách hàng VIP..."
+                    className="w-full min-h-[42px] bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white"
+                  />
+                  <datalist id="server-groups-list">
+                    {serverGroups.map((g) => (
+                      <option key={g.id} value={g.name}>
+                        {g.description || g.name}
+                      </option>
+                    ))}
+                  </datalist>
+                </div>
+
+                <div>
+                  <label className="block text-slate-300 mb-1 font-medium">
+                    Phân vùng lưu trữ NAS chỉ định
+                  </label>
+                  <select
+                    value={form.assigned_volume_id}
+                    onChange={(e) =>
+                      setForm({ ...form, assigned_volume_id: e.target.value })
+                    }
+                    className="w-full min-h-[42px] bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white"
+                  >
+                    <option value="">Tự động gán Volume ACTIVE ưu tiên cao nhất</option>
+                    {volumes.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name} ({v.mount_path}) — {v.status}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
@@ -1361,20 +1778,23 @@ export default function ServersPage() {
         </div>
       )}
 
-      {/* Test SSH & Panel Discovery Modal */}
-      {testingServer && (
+      {/* Server Group Manager Modal */}
+      {showGroupModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-2xl w-full p-4 sm:p-6 space-y-4 max-h-[calc(100dvh-2rem)] overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-2xl w-full p-4 sm:p-6 space-y-5 max-h-[calc(100dvh-2rem)] overflow-y-auto">
             <div className="flex items-start justify-between gap-3">
-              <h3 className="text-sm sm:text-base font-bold text-white break-all">
-                Kiểm tra SSH & Quét Tự động{' '}
-                {PANEL_LABELS[testingServer.panel_type] ||
-                  testingServer.panel_type}{' '}
-                — {testingServer.hostname}
-              </h3>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <FolderKanban className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <span>Quản lý Nhóm Máy chủ VPS</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Tạo và phân loại máy chủ theo cụm Datacenter, dòng dịch vụ hoặc khách hàng để lọc và kích hoạt sao lưu hàng loạt.
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setTestingServer(null)}
+                onClick={() => setShowGroupModal(false)}
                 aria-label="Đóng"
                 className="h-10 w-10 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 shrink-0"
               >
@@ -1382,138 +1802,429 @@ export default function ServersPage() {
               </button>
             </div>
 
-            {testLoading ? (
-              <div className="py-12 text-center text-xs text-slate-400">
-                Đang kết nối SSH và đọc dữ liệu cấu hình{' '}
-                {PANEL_LABELS[testingServer.panel_type] ||
-                  testingServer.panel_type}
-                ...
+            <form
+              onSubmit={handleSaveGroup}
+              className="bg-slate-950 p-3.5 rounded-xl border border-slate-800 space-y-3 text-xs"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  required
+                  value={groupFormName}
+                  onChange={(e) => setGroupFormName(e.target.value)}
+                  placeholder="Tên nhóm (VD: Cụm Hosting VN)"
+                  className="sm:col-span-2 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white"
+                />
+                <select
+                  value={groupFormColor}
+                  onChange={(e) =>
+                    setGroupFormColor(e.target.value as ServerGroupColor)
+                  }
+                  className="min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white"
+                >
+                  {GROUP_COLOR_OPTIONS.map((c) => (
+                    <option key={c.value} value={c.value}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
               </div>
-            ) : testResult?.ok ? (
-              <div className="space-y-4 text-xs">
-                <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="flex items-start sm:items-center gap-2 min-w-0">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
-                    <span className="break-words">
-                      Kết nối SSH thành công ({testResult.ssh?.osInfo}) — Độ trễ:{' '}
-                      {testResult.ssh?.latencyMs}ms
-                    </span>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  value={groupFormDesc}
+                  onChange={(e) => setGroupFormDesc(e.target.value)}
+                  placeholder="Mô tả ngắn (tùy chọn)..."
+                  className="flex-1 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white"
+                />
+                <div className="flex items-center gap-2 shrink-0">
+                  {editingGroup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingGroup(null);
+                        setGroupFormName('');
+                        setGroupFormColor('blue');
+                        setGroupFormDesc('');
+                      }}
+                      className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                    >
+                      Hủy sửa
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={savingGroup}
+                    className="min-h-[40px] px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-semibold whitespace-nowrap"
+                  >
+                    {savingGroup
+                      ? 'Đang lưu...'
+                      : editingGroup
+                      ? 'Cập nhật Nhóm'
+                      : '+ Tạo Nhóm Mới'}
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            <div className="space-y-2.5">
+              {serverGroups.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                  Chưa có nhóm máy chủ nào. Nhập tên nhóm phía trên để tạo mới.
+                </div>
+              ) : (
+                serverGroups.map((g) => {
+                  const cnt = servers.filter(
+                    (s) =>
+                      (s.group_name || '').trim().toLowerCase() ===
+                      g.name.toLowerCase()
+                  ).length;
+                  return (
+                    <div
+                      key={g.id}
+                      className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-2.5 py-0.5 rounded border font-semibold ${
+                              GROUP_COLOR_CLASSES[g.color] ||
+                              GROUP_COLOR_CLASSES.blue
+                            }`}
+                          >
+                            📁 {g.name}
+                          </span>
+                          <span className="text-slate-400 font-mono text-[11px]">
+                            {cnt} máy chủ
+                          </span>
+                        </div>
+                        {g.description && (
+                          <div className="text-[11px] text-slate-400 break-words">
+                            {g.description}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingGroup(g);
+                            setGroupFormName(g.name);
+                            setGroupFormColor(g.color || 'blue');
+                            setGroupFormDesc(g.description || '');
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                        >
+                          Sửa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteGroup(g)}
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600/30 text-rose-400 border border-slate-700"
+                        >
+                          Xóa
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Test SSH, Panel Discovery & User Backup Selection Modal */}
+      {testingServer &&
+        (() => {
+          const allDiscovered = testResult?.domains || [];
+          const accounts = groupDomainsIntoSelectableAccounts(
+            allDiscovered,
+            testingServer.panel_type
+          );
+          const excludedLowerSet = new Set(
+            excludedUsersDraft.map((u) => u.toLowerCase())
+          );
+          const selectedAccCount = accounts.filter(
+            (a) => !excludedLowerSet.has(a.key.toLowerCase())
+          ).length;
+          const filteredAccounts = accounts.filter((acc) => {
+            const q = userFilterSearch.trim().toLowerCase();
+            if (!q) return true;
+            return (
+              acc.label.toLowerCase().includes(q) ||
+              acc.systemUser.toLowerCase().includes(q) ||
+              acc.domains.some((d) => d.domain.toLowerCase().includes(q))
+            );
+          });
+
+          const toggleAccountSelection = (accountKey: string) => {
+            setUserFilterSavedMsg(null);
+            setExcludedUsersDraft((prev) => {
+              const exists = prev.some(
+                (item) => item.toLowerCase() === accountKey.toLowerCase()
+              );
+              if (exists) {
+                return prev.filter(
+                  (item) => item.toLowerCase() !== accountKey.toLowerCase()
+                );
+              }
+              return [...prev, accountKey];
+            });
+          };
+
+          return (
+            <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-3xl w-full p-4 sm:p-6 space-y-4 max-h-[calc(100dvh-2rem)] overflow-y-auto">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-sm sm:text-base font-bold text-white break-all">
+                      Quét Tự động &amp; Chọn User Sao lưu (
+                      {PANEL_LABELS[testingServer.panel_type] ||
+                        testingServer.panel_type}
+                      ) — {testingServer.hostname}
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Tick chọn hoặc bỏ chọn các User / Tài khoản cần đưa vào tiến trình sao lưu của máy chủ này.
+                    </p>
                   </div>
-                  <span className="font-mono text-[11px] shrink-0">
-                    {testResult.ssh?.uptime}
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={testLoading}
+                      onClick={() => void handleTestDiscovery(testingServer, false)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 text-xs inline-flex items-center gap-1.5"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          testLoading ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>Quét lại từ VPS</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTestingServer(null)}
+                      aria-label="Đóng"
+                      className="h-10 w-10 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 shrink-0"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
                 </div>
 
-                <div>
-                  <div className="font-semibold text-slate-200 mb-2">
-                    Danh sách Website, Subdomain &amp; Database (MySQL / PostgreSQL) tự động phát hiện (
-                    {testResult.domains?.length || 0} websites —{' '}
-                    {(testResult.domains || []).filter((d) => d.isSubdomain).length}{' '}
-                    subdomains):
+                {testLoading ? (
+                  <div className="py-12 text-center text-xs text-slate-400">
+                    Đang kết nối SSH và đọc dữ liệu cấu hình{' '}
+                    {PANEL_LABELS[testingServer.panel_type] ||
+                      testingServer.panel_type}
+                    ...
                   </div>
-                  <div className="border border-slate-800 rounded-xl overflow-hidden">
-                    {/* Mobile Domain Card List (< sm) */}
-                    <div className="sm:hidden divide-y divide-slate-800">
-                      {(testResult.domains || []).map((d) => (
-                        <div
-                          key={d.domain}
-                          className="p-3.5 space-y-2 bg-slate-950/40"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="font-semibold text-white flex flex-wrap items-center gap-1.5 min-w-0">
-                              <span className="break-all">{d.domain}</span>
-                              {d.isSubdomain && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30 font-medium shrink-0">
-                                  SUB
-                                </span>
-                              )}
-                            </div>
-                            <span className="font-mono text-[11px] text-cyan-300 px-2 py-0.5 rounded bg-slate-900 border border-slate-800 shrink-0">
-                              {d.systemUser}
-                            </span>
-                          </div>
-
-                          <div className="text-[11px] font-mono text-slate-400 break-all">
-                            {d.webroot}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                            {d.databases.length === 0 ? (
-                              <span className="text-[11px] text-slate-500">
-                                Không dùng Database
-                              </span>
-                            ) : (
-                              d.databases.map((db) => {
-                                const isPg = db.engine === 'POSTGRESQL';
-                                return (
-                                  <span
-                                    key={db.name}
-                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-mono text-[11px] break-all"
-                                  >
-                                    <span>{db.name}</span>
-                                    <span
-                                      className={`px-1 py-0.5 rounded text-[9px] font-sans font-semibold shrink-0 border ${
-                                        isPg
-                                          ? 'bg-violet-500/20 text-violet-300 border-violet-500/35'
-                                          : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
-                                      }`}
-                                    >
-                                      {isPg ? 'PostgreSQL' : 'MySQL'}
-                                    </span>
-                                  </span>
-                                );
-                              })
-                            )}
-                          </div>
-                        </div>
-                      ))}
+                ) : testResult?.ok ? (
+                  <div className="space-y-4 text-xs">
+                    <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-start sm:items-center gap-2 min-w-0">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+                        <span className="break-words">
+                          Kết nối SSH sẵn sàng ({testResult.ssh?.osInfo})
+                          {testResult.ssh?.latencyMs
+                            ? ` — Độ trễ: ${testResult.ssh.latencyMs}ms`
+                            : ''}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[11px] shrink-0">
+                        {testResult.ssh?.uptime}
+                      </span>
                     </div>
 
-                    {/* Tablet/Desktop Table (>= sm) */}
-                    <div className="hidden sm:block overflow-x-auto">
-                      <table className="w-full min-w-[600px] text-left text-xs">
-                        <thead className="bg-slate-950 text-slate-400">
-                          <tr>
-                            <th className="p-2.5">Domain / Subdomain</th>
-                            <th className="p-2.5">System User</th>
-                            <th className="p-2.5">Đường dẫn gốc trên VPS</th>
-                            <th className="p-2.5">Databases (MySQL / PostgreSQL)</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800">
-                          {(testResult.domains || []).map((d) => (
-                            <tr key={d.domain}>
-                              <td className="p-2.5 font-semibold text-white">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span>{d.domain}</span>
-                                  {d.isSubdomain && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30 font-medium">
-                                      SUB
+                    {/* Interactive User / Account Tick Selector */}
+                    {accounts.length > 0 && (
+                      <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                          <div>
+                            <div className="font-semibold text-white flex items-center gap-2">
+                              <Users className="w-4 h-4 text-cyan-400 shrink-0" />
+                              <span>
+                                Tùy chọn (Tick) User / Tài khoản sẽ Sao lưu (
+                                {selectedAccCount}/{accounts.length} được chọn)
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 mt-0.5">
+                              Các User bị bỏ tick sẽ được bỏ qua hoàn toàn (cả mã nguồn, Database và Mail/Cron) khi chạy sao lưu.
+                            </p>
+                          </div>
+
+                          {userRole === 'ADMIN' && (
+                            <button
+                              type="button"
+                              disabled={savingUserFilter}
+                              onClick={() => void handleSaveUserFilter()}
+                              className="min-h-[38px] px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold whitespace-nowrap shrink-0 shadow-sm"
+                            >
+                              {savingUserFilter
+                                ? 'Đang lưu...'
+                                : '💾 Lưu danh sách User Sao lưu'}
+                            </button>
+                          )}
+                        </div>
+
+                        {userFilterSavedMsg && (
+                          <div className="p-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-[11px]">
+                            {userFilterSavedMsg}
+                          </div>
+                        )}
+
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <input
+                            type="text"
+                            value={userFilterSearch}
+                            onChange={(e) =>
+                              setUserFilterSearch(e.target.value)
+                            }
+                            placeholder="Tìm nhanh theo tên User hoặc Domain..."
+                            className="w-full sm:w-64 min-h-[36px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-white outline-none"
+                          />
+                          {userRole === 'ADMIN' && (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUserFilterSavedMsg(null);
+                                  setExcludedUsersDraft([]);
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 text-[11px] font-medium"
+                              >
+                                ✓ Chọn tất cả ({accounts.length})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUserFilterSavedMsg(null);
+                                  setExcludedUsersDraft(
+                                    accounts.map((a) => a.key)
+                                  );
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-[11px] font-medium"
+                              >
+                                ✕ Bỏ chọn tất cả
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                          {filteredAccounts.map((acc) => {
+                            const isChecked = !excludedLowerSet.has(
+                              acc.key.toLowerCase()
+                            );
+                            const domNames = acc.domains
+                              .map((d) => d.domain)
+                              .join(', ');
+                            return (
+                              <label
+                                key={acc.key}
+                                className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                                  isChecked
+                                    ? 'bg-slate-900/90 border-emerald-500/35 text-white'
+                                    : 'bg-slate-900/30 border-slate-800 text-slate-500'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  disabled={userRole !== 'ADMIN'}
+                                  checked={isChecked}
+                                  onChange={() =>
+                                    toggleAccountSelection(acc.key)
+                                  }
+                                  className="mt-0.5 shrink-0"
+                                />
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="font-mono font-bold text-cyan-300 truncate">
+                                      {acc.label}
                                     </span>
-                                  )}
+                                    <span className="text-[10px] text-slate-400 shrink-0">
+                                      {acc.domains.length} web •{' '}
+                                      {acc.databasesCount} DB
+                                    </span>
+                                  </div>
+                                  <div
+                                    className="text-[11px] text-slate-400 truncate"
+                                    title={domNames}
+                                  >
+                                    {domNames}
+                                  </div>
                                 </div>
-                              </td>
-                              <td className="p-2.5 font-mono text-cyan-300">
-                                {d.systemUser}
-                              </td>
-                              <td className="p-2.5 font-mono text-slate-400">
-                                {d.webroot}
-                              </td>
-                              <td className="p-2.5 font-mono">
-                                {d.databases.length === 0 ? (
-                                  <span className="text-slate-500">—</span>
-                                ) : (
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {d.databases.map((db) => {
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="font-semibold text-slate-200 mb-2">
+                        Danh sách Website, Subdomain &amp; Database (MySQL /
+                        PostgreSQL) tự động phát hiện ({allDiscovered.length}{' '}
+                        websites —{' '}
+                        {allDiscovered.filter((d) => d.isSubdomain).length}{' '}
+                        subdomains):
+                      </div>
+                      <div className="border border-slate-800 rounded-xl overflow-hidden max-h-72 overflow-y-auto">
+                        {/* Mobile Domain Card List (< sm) */}
+                        <div className="sm:hidden divide-y divide-slate-800">
+                          {allDiscovered.map((d) => {
+                            const skipped = isDomainExcludedByUserFilter(
+                              d,
+                              excludedUsersDraft
+                            );
+                            return (
+                              <div
+                                key={d.domain}
+                                className={`p-3.5 space-y-2 ${
+                                  skipped
+                                    ? 'bg-slate-950/20 opacity-50'
+                                    : 'bg-slate-950/40'
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="font-semibold text-white flex flex-wrap items-center gap-1.5 min-w-0">
+                                    <span className="break-all">{d.domain}</span>
+                                    {d.isSubdomain && (
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30 font-medium shrink-0">
+                                        SUB
+                                      </span>
+                                    )}
+                                    {skipped && (
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                        Đã bỏ chọn
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="font-mono text-[11px] text-cyan-300 px-2 py-0.5 rounded bg-slate-900 border border-slate-800 shrink-0">
+                                    {d.systemUser}
+                                  </span>
+                                </div>
+
+                                <div className="text-[11px] font-mono text-slate-400 break-all">
+                                  {d.webroot}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                  {d.databases.length === 0 ? (
+                                    <span className="text-[11px] text-slate-500">
+                                      Không dùng Database
+                                    </span>
+                                  ) : (
+                                    d.databases.map((db) => {
                                       const isPg = db.engine === 'POSTGRESQL';
                                       return (
                                         <span
                                           key={db.name}
-                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-emerald-300 text-[11px]"
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-mono text-[11px] break-all"
                                         >
                                           <span>{db.name}</span>
                                           <span
-                                            className={`px-1 py-0.5 rounded text-[9px] font-sans font-semibold border ${
+                                            className={`px-1 py-0.5 rounded text-[9px] font-sans font-semibold shrink-0 border ${
                                               isPg
                                                 ? 'bg-violet-500/20 text-violet-300 border-violet-500/35'
                                                 : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
@@ -1523,26 +2234,106 @@ export default function ServersPage() {
                                           </span>
                                         </span>
                                       );
-                                    })}
-                                  </div>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                                    })
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {/* Tablet/Desktop Table (>= sm) */}
+                        <div className="hidden sm:block overflow-x-auto">
+                          <table className="w-full min-w-[600px] text-left text-xs">
+                            <thead className="bg-slate-950 text-slate-400">
+                              <tr>
+                                <th className="p-2.5">Domain / Subdomain</th>
+                                <th className="p-2.5">System User</th>
+                                <th className="p-2.5">Đường dẫn gốc trên VPS</th>
+                                <th className="p-2.5">
+                                  Databases (MySQL / PostgreSQL)
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800">
+                              {allDiscovered.map((d) => {
+                                const skipped = isDomainExcludedByUserFilter(
+                                  d,
+                                  excludedUsersDraft
+                                );
+                                return (
+                                  <tr
+                                    key={d.domain}
+                                    className={skipped ? 'opacity-45' : ''}
+                                  >
+                                    <td className="p-2.5 font-semibold text-white">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span>{d.domain}</span>
+                                        {d.isSubdomain && (
+                                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30 font-medium">
+                                            SUB
+                                          </span>
+                                        )}
+                                        {skipped && (
+                                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-normal">
+                                            Bỏ qua
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="p-2.5 font-mono text-cyan-300">
+                                      {d.systemUser}
+                                    </td>
+                                    <td className="p-2.5 font-mono text-slate-400">
+                                      {d.webroot}
+                                    </td>
+                                    <td className="p-2.5 font-mono">
+                                      {d.databases.length === 0 ? (
+                                        <span className="text-slate-500">—</span>
+                                      ) : (
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          {d.databases.map((db) => {
+                                            const isPg =
+                                              db.engine === 'POSTGRESQL';
+                                            return (
+                                              <span
+                                                key={db.name}
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-emerald-300 text-[11px]"
+                                              >
+                                                <span>{db.name}</span>
+                                                <span
+                                                  className={`px-1 py-0.5 rounded text-[9px] font-sans font-semibold border ${
+                                                    isPg
+                                                      ? 'bg-violet-500/20 text-violet-300 border-violet-500/35'
+                                                      : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                                                  }`}
+                                                >
+                                                  {isPg ? 'PostgreSQL' : 'MySQL'}
+                                                </span>
+                                              </span>
+                                            );
+                                          })}
+                                        </div>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
                     </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="p-4 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 break-words">
+                    ❌ Kết nối thất bại: {testResult?.error}
+                  </div>
+                )}
               </div>
-            ) : (
-              <div className="p-4 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 break-words">
-                ❌ Kết nối thất bại: {testResult?.error}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+            </div>
+          );
+        })()}
     </div>
   );
 }

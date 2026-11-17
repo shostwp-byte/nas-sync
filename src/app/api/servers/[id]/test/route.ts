@@ -4,6 +4,7 @@ import { recordAuditLog } from '@/lib/audit';
 import { requireRole } from '@/lib/auth';
 import { getDb } from '@/lib/db';
 import { getPanelAdapter } from '@/lib/engine/adapters';
+import { parseExcludedUsersJson } from '@/lib/engine/user-filter';
 import { testSshConnection } from '@/lib/ssh';
 import type { ServerRecord } from '@/types';
 
@@ -63,8 +64,12 @@ export async function POST(
     const domains = await adapter.discoverDomains(refreshedServer);
 
     db.prepare(
-      `UPDATE servers SET status = 'ONLINE', last_connected_at = datetime('now') WHERE id = ?`
-    ).run(server.id);
+      `UPDATE servers
+       SET status = 'ONLINE',
+           last_connected_at = datetime('now'),
+           discovered_users_cache_json = ?
+       WHERE id = ?`
+    ).run(JSON.stringify(domains), server.id);
 
     recordAuditLog({
       session: guard.session,
@@ -82,6 +87,9 @@ export async function POST(
       host_key_status: refreshedServer.host_key_status,
       host_key_fingerprint: refreshedServer.host_key_fingerprint,
       domains,
+      excluded_users: parseExcludedUsersJson(
+        String(refreshedServer.excluded_users_json || '[]')
+      ),
     });
   } catch (err) {
     return safeErrorJson(err, 'Kiểm tra kết nối SSH máy chủ thất bại.');

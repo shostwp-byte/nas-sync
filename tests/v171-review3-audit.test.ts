@@ -1338,3 +1338,273 @@ define( 'DB_HOST', 'localhost:3306' );
     'aapanel.ts không được chứa \\n chưa thoát bên trong template literal'
   );
 });
+
+test('Server Groups, Selective User Backup Filter & Cross-Panel DirectAdmin DB Credentials Restore', async () => {
+  const { getDataDir, getDb } = await import('../src/lib/db');
+  const {
+    filterDomainsByExcludedUsers,
+    groupDomainsIntoSelectableAccounts,
+    parseExcludedUsersJson,
+  } = await import('../src/lib/engine/user-filter');
+  const { applyConfigReplacements } = await import(
+    '../src/lib/engine/config-rewriter'
+  );
+  const {
+    buildDirectUserMysqlCredentials,
+    executeRestoreJob,
+  } = await import('../src/lib/engine/restore-worker');
+
+  const db = getDb();
+
+  // 1) Kiểm tra bảng server_groups & cột group_name trên servers
+  const grpIns = db
+    .prepare(
+      `INSERT INTO server_groups (name, color, description) VALUES ('Cum Hosting VN', 'emerald', 'Cum VPS mien Nam')`
+    )
+    .run();
+  assert.ok(Number(grpIns.lastInsertRowid) > 0);
+
+  db.prepare(
+    `UPDATE servers SET group_name = 'Cum Hosting VN' WHERE hostname = 'mock-restore-srv'`
+  ).run();
+  const groupedSrv = db
+    .prepare(
+      `SELECT group_name FROM servers WHERE hostname = 'mock-restore-srv'`
+    )
+    .get() as { group_name: string };
+  assert.equal(groupedSrv.group_name, 'Cum Hosting VN');
+
+  // 2) Kiểm tra gom nhóm và lọc User sao lưu (DirectAdmin theo systemUser, aaPanel theo domain)
+  const daDomains = [
+    {
+      domain: 'site1.vn',
+      systemUser: 'user_a',
+      webroot: '/home/user_a/domains/site1.vn/public_html',
+      phpVersion: '8.2',
+      databases: [{ name: 'user_a_db1' }],
+    },
+    {
+      domain: 'sub.site1.vn',
+      systemUser: 'user_a',
+      parentDomain: 'site1.vn',
+      isSubdomain: true,
+      webroot: '/home/user_a/domains/sub.site1.vn/public_html',
+      phpVersion: '8.2',
+      databases: [],
+    },
+    {
+      domain: 'site2.vn',
+      systemUser: 'user_b',
+      webroot: '/home/user_b/domains/site2.vn/public_html',
+      phpVersion: '8.2',
+      databases: [{ name: 'user_b_db1' }],
+    },
+  ];
+  const daAccounts = groupDomainsIntoSelectableAccounts(
+    daDomains,
+    'DIRECTADMIN'
+  );
+  assert.equal(daAccounts.length, 2);
+  assert.equal(daAccounts[0].key, 'user_a');
+  assert.equal(daAccounts[0].domains.length, 2);
+
+  const filteredDa = filterDomainsByExcludedUsers(
+    daDomains,
+    parseExcludedUsersJson('["user_b"]')
+  );
+  assert.equal(filteredDa.included.length, 2);
+  assert.equal(filteredDa.skipped.length, 1);
+  assert.equal(filteredDa.skipped[0].domain, 'site2.vn');
+
+  const aaDomains = [
+    {
+      domain: 'aasite1.vn',
+      systemUser: 'www',
+      webroot: '/www/wwwroot/aasite1.vn',
+      phpVersion: 'aaPanel-PHP',
+      databases: [{ name: 'sql_aasite1' }],
+    },
+    {
+      domain: 'aasite2.vn',
+      systemUser: 'www',
+      webroot: '/www/wwwroot/aasite2.vn',
+      phpVersion: 'aaPanel-PHP',
+      databases: [{ name: 'sql_aasite2' }],
+    },
+  ];
+  const aaAccounts = groupDomainsIntoSelectableAccounts(aaDomains, 'AAPANEL');
+  assert.equal(aaAccounts.length, 2);
+  assert.equal(aaAccounts[0].key, 'aasite1.vn');
+
+  // 3) Kiểm tra buildDirectUserMysqlCredentials & applyConfigReplacements với dbCredentialsOverride
+  const directCreds = buildDirectUserMysqlCredentials({
+    dbUser: 'dauser_wp',
+    dbPassword: "My'Pass$100!",
+    dbHost: 'localhost',
+  });
+  assert.equal(directCreds.user, 'dauser_wp');
+  assert.ok(
+    directCreds.remoteAuthPrelude?.includes(
+      Buffer.from("My'Pass$100!", 'utf8').toString('base64')
+    )
+  );
+
+  const rawAaWpConfig = `<?php
+// define( 'DB_NAME', 'commented_db' );
+/* define( 'DB_PASSWORD', 'commented_pass' ); */
+define( 'DB_NAME', 'sql_aapanel_old' );
+define( 'DB_USER', 'sql_aapanel_user' );
+define( 'DB_PASSWORD', 'OldAaPanelPass123' );
+define( 'DB_HOST', '127.0.0.1' );
+$table_prefix = 'wp_';
+`;
+  const rewrittenWp = applyConfigReplacements('wp-config.php', rawAaWpConfig, {
+    changedDbs: [],
+    dbCredentialsOverride: {
+      dbName: 'dauser_newdb',
+      dbUser: 'dauser_newuser',
+      dbPassword: "NewDa'Pass$2026!",
+      dbHost: 'localhost',
+    },
+  });
+  assert.ok(rewrittenWp.includes("// define( 'DB_NAME', 'commented_db' );"));
+  assert.ok(rewrittenWp.includes("define( 'DB_NAME', 'dauser_newdb' )"));
+  assert.ok(rewrittenWp.includes("define( 'DB_USER', 'dauser_newuser' )"));
+  assert.ok(
+    rewrittenWp.includes("define( 'DB_PASSWORD', 'NewDa\\'Pass$2026!' )")
+  );
+  assert.ok(rewrittenWp.includes("define( 'DB_HOST', 'localhost' )"));
+
+  // 4) Kiểm tra tích hợp executeRestoreJob khi di chuyển chéo aaPanel -> DirectAdmin có nhập targetDbCredentials
+  const volRow = db
+    .prepare('SELECT id, mount_path FROM storage_volumes ORDER BY id ASC LIMIT 1')
+    .get() as { id: number; mount_path: string };
+  const daSrvRow = db
+    .prepare("SELECT id, hostname FROM servers WHERE hostname = 'mock-restore-srv' LIMIT 1")
+    .get() as { id: number; hostname: string };
+
+  const snapName = '2026-11-17_21-00-00';
+  const domainDir = path.join(
+    volRow.mount_path,
+    daSrvRow.hostname,
+    snapName,
+    'home',
+    'domains',
+    'aapanel-to-da.vn'
+  );
+  const pubDir = path.join(domainDir, 'public_html');
+  const dbDir = path.join(domainDir, 'databases');
+  fs.mkdirSync(pubDir, { recursive: true });
+  fs.mkdirSync(dbDir, { recursive: true });
+  fs.writeFileSync(path.join(pubDir, 'wp-config.php'), rawAaWpConfig, 'utf8');
+  fs.writeFileSync(
+    path.join(dbDir, 'sql_aapanel_old.sql'),
+    'CREATE TABLE wp_posts (ID INT PRIMARY KEY);\n',
+    'utf8'
+  );
+
+  const srcJobIns = db
+    .prepare(
+      `INSERT INTO backup_jobs (job_type, server_id, volume_id, snapshot_name, status, progress_percent, current_phase)
+       VALUES ('BACKUP', ?, ?, ?, 'COMPLETED', 100, 'Hoàn tất')`
+    )
+    .run(daSrvRow.id, volRow.id, snapName);
+  const srcJobId = Number(srcJobIns.lastInsertRowid);
+
+  const itemIns = db
+    .prepare(
+      `INSERT INTO backup_items
+       (job_id, server_id, volume_id, snapshot_name, domain_name, system_user, webroot_size_bytes, databases_list, verification_status)
+       VALUES (?, ?, ?, ?, 'aapanel-to-da.vn', 'www', 32768, ?, 'PASSED')`
+    )
+    .run(
+      srcJobId,
+      daSrvRow.id,
+      volRow.id,
+      snapName,
+      JSON.stringify([
+        {
+          name: 'sql_aapanel_old',
+          file: 'sql_aapanel_old.sql',
+          size_bytes: 2048,
+          db_user: 'sql_aapanel_user',
+          engine: 'MYSQL',
+        },
+      ])
+    );
+  const itemId = Number(itemIns.lastInsertRowid);
+
+  const restoreOpts = {
+    sourceJobId: srcJobId,
+    backupItemId: itemId,
+    mode: 'FULL' as const,
+    targetServerId: daSrvRow.id,
+    targetSystemUser: 'dauser',
+    targetDomainName: 'aapanel-to-da.vn',
+    selectedDatabases: ['sql_aapanel_old'],
+    targetDbMap: { sql_aapanel_old: 'dauser_wpdb' },
+    targetDbCredentials: {
+      sql_aapanel_old: {
+        dbName: 'dauser_wpdb',
+        dbUser: 'dauser_wpuser',
+        dbPassword: 'DaDirectPassword2026!',
+        dbHost: 'localhost',
+      },
+    },
+    autoPatchConfig: true,
+  };
+  const rstJobIns = db
+    .prepare(
+      `INSERT INTO backup_jobs
+       (job_type, server_id, target_server_id, volume_id, snapshot_name, status, progress_percent, current_phase, current_domain, restore_options)
+       VALUES ('RESTORE', ?, ?, ?, ?, 'QUEUED', 0, 'Đang chuẩn bị khôi phục...', 'aapanel-to-da.vn', ?)`
+    )
+    .run(
+      daSrvRow.id,
+      daSrvRow.id,
+      volRow.id,
+      snapName,
+      JSON.stringify(restoreOpts)
+    );
+  const rstJobId = Number(rstJobIns.lastInsertRowid);
+
+  await executeRestoreJob(rstJobId);
+
+  const finishedJob = db
+    .prepare('SELECT status, live_log FROM backup_jobs WHERE id = ?')
+    .get(rstJobId) as { status: string; live_log: string };
+  assert.equal(finishedJob.status, 'COMPLETED');
+  assert.ok(
+    finishedJob.live_log.includes('dauser_wpdb') &&
+      finishedJob.live_log.includes('dauser_wpuser'),
+    'Log khôi phục phải ghi nhận thông tin DB Name và DB User đích trên DirectAdmin'
+  );
+
+  const restoredWpPath = path.join(
+    getDataDir(),
+    'restored_preview',
+    daSrvRow.hostname,
+    'aapanel-to-da.vn',
+    'public_html',
+    'wp-config.php'
+  );
+  const finalWpContent = fs.readFileSync(restoredWpPath, 'utf8');
+  assert.ok(
+    finalWpContent.includes("define( 'DB_NAME', 'dauser_wpdb' )"),
+    'wp-config.php phải cập nhật DB_NAME sang dauser_wpdb'
+  );
+  assert.ok(
+    finalWpContent.includes("define( 'DB_USER', 'dauser_wpuser' )"),
+    'wp-config.php phải cập nhật DB_USER sang dauser_wpuser'
+  );
+  assert.ok(
+    finalWpContent.includes(
+      "define( 'DB_PASSWORD', 'DaDirectPassword2026!' )"
+    ),
+    'wp-config.php phải cập nhật DB_PASSWORD sang mật khẩu DirectAdmin mới'
+  );
+  assert.ok(
+    finalWpContent.includes("define( 'DB_HOST', 'localhost' )"),
+    'wp-config.php phải cập nhật DB_HOST sang localhost'
+  );
+});

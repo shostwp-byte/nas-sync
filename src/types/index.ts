@@ -75,6 +75,24 @@ export interface SSHKeyRecord {
 
 export type HostKeyStatus = 'UNPINNED' | 'VERIFIED' | 'MISMATCH';
 
+export type ServerGroupColor =
+  | 'blue'
+  | 'emerald'
+  | 'amber'
+  | 'violet'
+  | 'cyan'
+  | 'rose';
+
+export interface ServerGroupRecord {
+  id: number;
+  name: string;
+  color: ServerGroupColor;
+  description: string;
+  sort_order: number;
+  servers_count?: number;
+  created_at: string;
+}
+
 export interface ServerRecord {
   id: number;
   hostname: string;
@@ -83,6 +101,7 @@ export interface ServerRecord {
   ssh_user: string;
   ssh_key_path: string;
   panel_type: PanelType;
+  group_name?: string;
   assigned_volume_id: number | null;
   assigned_volume_name?: string;
   assigned_volume_path?: string;
@@ -92,6 +111,8 @@ export interface ServerRecord {
   last_connected_at: string | null;
   notes: string;
   custom_excludes?: string;
+  excluded_users_json?: string;
+  discovered_users_cache_json?: string;
   backup_mailboxes?: number;
   backup_cronjobs?: number;
   backup_vhost_configs?: number;
@@ -272,6 +293,13 @@ export interface InProgressState {
   >;
 }
 
+export interface TargetDatabaseConnectionInput {
+  dbName: string;
+  dbUser: string;
+  dbPassword?: string;
+  dbHost?: string;
+}
+
 export interface RestoreRequestPayload {
   sourceJobId: number;
   backupItemId: number;
@@ -282,6 +310,7 @@ export interface RestoreRequestPayload {
   targetWebrootOverride?: string;
   selectedDatabases?: string[];
   targetDbMap?: Record<string, string>;
+  targetDbCredentials?: Record<string, TargetDatabaseConnectionInput>;
   autoPatchConfig?: boolean;
 }
 

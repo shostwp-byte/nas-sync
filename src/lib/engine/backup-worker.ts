@@ -29,6 +29,10 @@ import { assertSafe, isSafeDbName, isSafeSnapshotName } from './safe-names';
 import { verifyJobDatabasesInSandbox } from './sandbox-verifier';
 import { acquireSnapshotReadPin } from './snapshot-pins';
 import {
+  filterDomainsByExcludedUsers,
+  parseExcludedUsersJson,
+} from './user-filter';
+import {
   ensureActiveVolumeForBackup,
   refreshAllVolumes,
   resolveLatestSnapshotDir,
@@ -229,7 +233,47 @@ export async function executeBackupJob(
     });
 
     const adapter = getPanelAdapter(server);
-    const domains = await adapter.discoverDomains(server);
+    const allDiscoveredDomains = await adapter.discoverDomains(server);
+    db.prepare(
+      `UPDATE servers
+       SET last_connected_at = datetime('now'),
+           discovered_users_cache_json = ?
+       WHERE id = ?`
+    ).run(JSON.stringify(allDiscoveredDomains), server.id);
+
+    const excludedUsers = parseExcludedUsersJson(server.excluded_users_json);
+    const { included: domains, skipped: skippedDomains } =
+      filterDomainsByExcludedUsers(allDiscoveredDomains, excludedUsers);
+
+    const subCount = domains.filter((d) => d.isSubdomain).length;
+    appendLog(
+      `[Discovery] Tìm thấy ${allDiscoveredDomains.length} website trên máy chủ ${server.hostname}; đưa vào sao lưu ${domains.length} website (${
+        domains.length - subCount
+      } domain chính/addon, ${subCount} subdomain).`
+    );
+    if (skippedDomains.length > 0) {
+      const panelType = server.panel_type;
+      const skippedLabels = Array.from(
+        new Set(
+          skippedDomains.map((d) =>
+            panelType === 'AAPANEL' ||
+            d.systemUser === 'www' ||
+            d.systemUser === 'nobody'
+              ? d.parentDomain || d.domain
+              : d.systemUser
+          )
+        )
+      );
+      appendLog(
+        `[User Filter] ⏭️ Đã bỏ qua ${skippedDomains.length} domain thuộc User/Account đã bỏ tick (${skippedLabels.join(', ')}).`
+      );
+    }
+    if (allDiscoveredDomains.length > 0 && domains.length === 0) {
+      throw new Error(
+        'Tất cả User/Domain trên máy chủ này đang bị bỏ chọn trong cấu hình lọc User sao lưu. Vui lòng tick chọn ít nhất 1 User trước khi chạy sao lưu.'
+      );
+    }
+
     const hasMysqlDatabases = domains.some((d) =>
       d.databases.some((dbItem) => dbItem.engine !== 'POSTGRESQL')
     );
@@ -237,16 +281,6 @@ export async function executeBackupJob(
     if (server.is_mock || hasMysqlDatabases) {
       mysqlCreds = await adapter.getMysqlAdminCredentials(server);
     }
-
-    db.prepare(
-      `UPDATE servers SET last_connected_at = datetime('now') WHERE id = ?`
-    ).run(server.id);
-
-    const subCount = domains.filter((d) => d.isSubdomain).length;
-    appendLog(
-      `[Discovery] Tìm thấy ${domains.length} website (${domains.length - subCount
-      } domain chính/addon, ${subCount} subdomain) trên máy chủ ${server.hostname}.`
-    );
 
     const globalExcludes = getSetting('global_exclude_patterns', '');
     const customExcludePatterns = parseSafeExcludePatterns(

@@ -168,6 +168,15 @@ function initializeSchema(db: SqliteDatabase) {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS server_groups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      color TEXT NOT NULL DEFAULT 'blue',
+      description TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS servers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       hostname TEXT NOT NULL UNIQUE,
@@ -176,6 +185,7 @@ function initializeSchema(db: SqliteDatabase) {
       ssh_user TEXT NOT NULL DEFAULT 'root',
       ssh_key_path TEXT NOT NULL DEFAULT '',
       panel_type TEXT NOT NULL DEFAULT 'DIRECTADMIN',
+      group_name TEXT NOT NULL DEFAULT '',
       assigned_volume_id INTEGER REFERENCES storage_volumes(id) ON DELETE SET NULL,
       bw_limit_kbps INTEGER NOT NULL DEFAULT 25600,
       status TEXT NOT NULL DEFAULT 'ONLINE',
@@ -183,6 +193,8 @@ function initializeSchema(db: SqliteDatabase) {
       last_connected_at TEXT,
       notes TEXT NOT NULL DEFAULT '',
       custom_excludes TEXT NOT NULL DEFAULT '',
+      excluded_users_json TEXT NOT NULL DEFAULT '[]',
+      discovered_users_cache_json TEXT NOT NULL DEFAULT '[]',
       backup_mailboxes INTEGER NOT NULL DEFAULT 0,
       backup_cronjobs INTEGER NOT NULL DEFAULT 0,
       backup_vhost_configs INTEGER NOT NULL DEFAULT 0,
@@ -361,7 +373,10 @@ function initializeSchema(db: SqliteDatabase) {
   const migrations = [
     `ALTER TABLE backup_items ADD COLUMN is_subdomain INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE backup_items ADD COLUMN parent_domain TEXT`,
+    `ALTER TABLE servers ADD COLUMN group_name TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE servers ADD COLUMN custom_excludes TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE servers ADD COLUMN excluded_users_json TEXT NOT NULL DEFAULT '[]'`,
+    `ALTER TABLE servers ADD COLUMN discovered_users_cache_json TEXT NOT NULL DEFAULT '[]'`,
     `ALTER TABLE servers ADD COLUMN backup_mailboxes INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE servers ADD COLUMN backup_cronjobs INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE servers ADD COLUMN backup_vhost_configs INTEGER NOT NULL DEFAULT 0`,

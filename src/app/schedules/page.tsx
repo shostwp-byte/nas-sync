@@ -464,9 +464,57 @@ export default function SchedulesPage() {
               </div>
 
               <div>
-                <label className="block text-slate-300 mb-1.5 font-medium">
-                  Chọn Máy chủ VPS áp dụng
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-slate-300 font-medium">
+                    Chọn Máy chủ VPS áp dụng ({form.server_ids.length}/
+                    {servers.length})
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {Array.from(
+                      new Set(
+                        servers
+                          .map((s) => (s.group_name || '').trim())
+                          .filter(Boolean)
+                      )
+                    ).map((grp) => {
+                      const grpIds = servers
+                        .filter(
+                          (s) =>
+                            (s.group_name || '').trim().toLowerCase() ===
+                            grp.toLowerCase()
+                        )
+                        .map((s) => s.id);
+                      const allSelected =
+                        grpIds.length > 0 &&
+                        grpIds.every((id) => form.server_ids.includes(id));
+                      return (
+                        <button
+                          key={grp}
+                          type="button"
+                          onClick={() => {
+                            setForm((prev) => ({
+                              ...prev,
+                              server_ids: allSelected
+                                ? prev.server_ids.filter(
+                                    (id) => !grpIds.includes(id)
+                                  )
+                                : Array.from(
+                                    new Set([...prev.server_ids, ...grpIds])
+                                  ),
+                            }));
+                          }}
+                          className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                            allSelected
+                              ? 'bg-blue-600 text-white border-blue-500'
+                              : 'bg-slate-950 text-cyan-300 border-slate-700 hover:border-cyan-500/40'
+                          }`}
+                        >
+                          {allSelected ? '✓ ' : '+ '}Nhóm: {grp}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 <div className="space-y-2 max-h-40 overflow-y-auto p-3 rounded-xl bg-slate-950 border border-slate-800">
                   {servers.map((s) => (
                     <label
@@ -480,6 +528,11 @@ export default function SchedulesPage() {
                         className="mt-0.5 shrink-0"
                       />
                       <span className="break-all">
+                        {s.group_name ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 mr-1.5">
+                            📁 {s.group_name}
+                          </span>
+                        ) : null}
                         {s.hostname} ({s.panel_type})
                       </span>
                     </label>

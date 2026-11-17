@@ -346,12 +346,130 @@ export function buildSafeConfigReadScript(
   return wrapPrivilegeDropToSiteUser(siteUser, workerBody);
 }
 
+function escapePhpSingleQuoted(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function replaceActivePhpDefine(
+  source: string,
+  constNames: string[],
+  newValue: string
+): string {
+  const escapedNames = constNames.map(escapeRegExp).join('|');
+  const escapedVal = escapePhpSingleQuoted(newValue);
+  const re = new RegExp(
+    `(\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\r\\n]*|#[^\\r\\n]*)|(\\bdefine\\s*\\(\\s*(['"])(${escapedNames})\\3\\s*,\\s*)(['"])(?:\\\\.|(?!\\5)[^\\\\])*\\5(\\s*\\))`,
+    'gi'
+  );
+  return source.replace(
+    re,
+    (
+      fullMatch,
+      commentBlock: string | undefined,
+      prefix: string | undefined,
+      _q1: string | undefined,
+      _constName: string | undefined,
+      _q2: string | undefined,
+      suffix: string | undefined
+    ) => {
+      if (commentBlock !== undefined) {
+        return fullMatch;
+      }
+      return `${prefix}'${escapedVal}'${suffix}`;
+    }
+  );
+}
+
+function replaceActivePhpVarAssignment(
+  source: string,
+  varNames: string[],
+  newValue: string
+): string {
+  const escapedNames = varNames.map(escapeRegExp).join('|');
+  const escapedVal = escapePhpSingleQuoted(newValue);
+  const re = new RegExp(
+    `(\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\r\\n]*|#[^\\r\\n]*)|(\\$(?:${escapedNames})\\s*=\\s*)(['"])(?:\\\\.|(?!\\3)[^\\\\])*\\3`,
+    'gi'
+  );
+  return source.replace(
+    re,
+    (
+      fullMatch,
+      commentBlock: string | undefined,
+      prefix: string | undefined
+    ) => {
+      if (commentBlock !== undefined) {
+        return fullMatch;
+      }
+      return `${prefix}'${escapedVal}'`;
+    }
+  );
+}
+
+function replaceActivePhpArrayKey(
+  source: string,
+  keys: string[],
+  newValue: string
+): string {
+  const escapedKeys = keys.map(escapeRegExp).join('|');
+  const escapedVal = escapePhpSingleQuoted(newValue);
+  const re = new RegExp(
+    `(\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\r\\n]*|#[^\\r\\n]*)|((['"])(?:${escapedKeys})\\3\\s*=>\\s*)(['"])(?:\\\\.|(?!\\4)[^\\\\])*\\4`,
+    'gi'
+  );
+  return source.replace(
+    re,
+    (
+      fullMatch,
+      commentBlock: string | undefined,
+      prefix: string | undefined
+    ) => {
+      if (commentBlock !== undefined) {
+        return fullMatch;
+      }
+      return `${prefix}'${escapedVal}'`;
+    }
+  );
+}
+
+function replaceDotEnvKeyValue(
+  source: string,
+  keys: string[],
+  newValue: string
+): string {
+  let next = source;
+  const needsQuotes = /[\s#"']/u.test(newValue);
+  const formattedVal = needsQuotes
+    ? `"${newValue.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+    : newValue;
+  for (const key of keys) {
+    const escapedKey = escapeRegExp(key);
+    const re = new RegExp(
+      `^([ \\t]*(?:export[ \\t]+)?${escapedKey}[ \\t]*=[ \\t]*).*?(\\r?)$`,
+      'gm'
+    );
+    next = next.replace(
+      re,
+      (_m, pre: string, eol: string) => `${pre}${formattedVal}${eol}`
+    );
+  }
+  return next;
+}
+
+export interface DbCredentialsOverride {
+  dbName?: string;
+  dbUser?: string;
+  dbPassword?: string;
+  dbHost?: string;
+}
+
 export function applyConfigReplacements(
   fileName: string,
   content: string,
   options: {
     changedDbs: Array<[string, string]>;
     changedDbUsers?: Array<[string, string]>;
+    dbCredentialsOverride?: DbCredentialsOverride;
     sourceWebroot?: string;
     targetWebroot?: string;
   }
@@ -359,6 +477,127 @@ export function applyConfigReplacements(
   const normRel = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
   const baseName = path.posix.basename(normRel);
   let next = content;
+
+  const ov = options.dbCredentialsOverride;
+  if (ov) {
+    const cleanDbName = (ov.dbName || '').trim();
+    const cleanDbUser = (ov.dbUser || '').trim();
+    const cleanDbHost = (ov.dbHost || '').trim();
+    const hasPassword = ov.dbPassword !== undefined && ov.dbPassword !== '';
+
+    if (baseName === 'wp-config.php') {
+      if (cleanDbName) {
+        next = replaceActivePhpDefine(next, ['DB_NAME'], cleanDbName);
+      }
+      if (cleanDbUser) {
+        next = replaceActivePhpDefine(next, ['DB_USER'], cleanDbUser);
+      }
+      if (hasPassword) {
+        next = replaceActivePhpDefine(next, ['DB_PASSWORD'], ov.dbPassword!);
+      }
+      if (cleanDbHost) {
+        next = replaceActivePhpDefine(next, ['DB_HOST'], cleanDbHost);
+      }
+    } else if (baseName === '.env') {
+      if (cleanDbName) {
+        next = replaceDotEnvKeyValue(next, ['DB_DATABASE', 'DB_NAME'], cleanDbName);
+      }
+      if (cleanDbUser) {
+        next = replaceDotEnvKeyValue(next, ['DB_USERNAME', 'DB_USER'], cleanDbUser);
+      }
+      if (hasPassword) {
+        next = replaceDotEnvKeyValue(
+          next,
+          ['DB_PASSWORD', 'DB_PASS'],
+          ov.dbPassword!
+        );
+      }
+      if (cleanDbHost) {
+        next = replaceDotEnvKeyValue(
+          next,
+          ['DB_HOST', 'DB_HOSTNAME'],
+          cleanDbHost
+        );
+      }
+    } else if (baseName === 'configuration.php') {
+      if (cleanDbName) {
+        next = replaceActivePhpVarAssignment(next, ['db'], cleanDbName);
+      }
+      if (cleanDbUser) {
+        next = replaceActivePhpVarAssignment(next, ['user'], cleanDbUser);
+      }
+      if (hasPassword) {
+        next = replaceActivePhpVarAssignment(next, ['password'], ov.dbPassword!);
+      }
+      if (cleanDbHost) {
+        next = replaceActivePhpVarAssignment(next, ['host'], cleanDbHost);
+      }
+    } else if (baseName === 'config.php' || normRel === 'app/etc/env.php') {
+      if (cleanDbName) {
+        next = replaceActivePhpDefine(
+          next,
+          ['DB_DATABASE', 'DB_NAME'],
+          cleanDbName
+        );
+        next = replaceActivePhpArrayKey(
+          next,
+          ['dbname', 'database', 'db_name'],
+          cleanDbName
+        );
+        next = replaceActivePhpVarAssignment(
+          next,
+          ['dbname', 'db_name', 'database'],
+          cleanDbName
+        );
+      }
+      if (cleanDbUser) {
+        next = replaceActivePhpDefine(
+          next,
+          ['DB_USERNAME', 'DB_USER'],
+          cleanDbUser
+        );
+        next = replaceActivePhpArrayKey(
+          next,
+          ['username', 'user', 'db_user'],
+          cleanDbUser
+        );
+        next = replaceActivePhpVarAssignment(
+          next,
+          ['dbuser', 'db_user', 'username'],
+          cleanDbUser
+        );
+      }
+      if (hasPassword) {
+        next = replaceActivePhpDefine(
+          next,
+          ['DB_PASSWORD', 'DB_PASS'],
+          ov.dbPassword!
+        );
+        next = replaceActivePhpArrayKey(
+          next,
+          ['password', 'pass', 'db_password'],
+          ov.dbPassword!
+        );
+        next = replaceActivePhpVarAssignment(
+          next,
+          ['dbpass', 'db_password', 'password'],
+          ov.dbPassword!
+        );
+      }
+      if (cleanDbHost) {
+        next = replaceActivePhpDefine(
+          next,
+          ['DB_HOSTNAME', 'DB_HOST', 'DB_SERVER'],
+          cleanDbHost
+        );
+        next = replaceActivePhpArrayKey(
+          next,
+          ['host', 'hostname', 'db_host'],
+          cleanDbHost
+        );
+      }
+    }
+  }
 
   for (const [oldDb, newDb] of options.changedDbs) {
     if (!oldDb || !newDb || oldDb === newDb) continue;
@@ -768,6 +1007,7 @@ export async function patchRestoredWebConfigOverSsh(params: {
   sourceWebroot: string;
   dbRenameMap: Record<string, string>;
   dbUserRenameMap?: Record<string, string>;
+  dbCredentialsOverride?: DbCredentialsOverride;
   isMock: boolean;
   mockWebrootDir?: string;
   jobId?: number;
@@ -810,7 +1050,21 @@ export async function patchRestoredWebConfigOverSsh(params: {
       isSafeWebroot(cleanTargetWebroot)
   );
 
-  if (changedDbs.length === 0 && changedDbUsers.length === 0 && !webrootChanged) {
+  const hasCredsOverride = Boolean(
+    params.dbCredentialsOverride &&
+      (params.dbCredentialsOverride.dbName?.trim() ||
+        params.dbCredentialsOverride.dbUser?.trim() ||
+        (params.dbCredentialsOverride.dbPassword !== undefined &&
+          params.dbCredentialsOverride.dbPassword !== '') ||
+        params.dbCredentialsOverride.dbHost?.trim())
+  );
+
+  if (
+    changedDbs.length === 0 &&
+    changedDbUsers.length === 0 &&
+    !hasCredsOverride &&
+    !webrootChanged
+  ) {
     return { patchedFiles: [] };
   }
 
@@ -862,6 +1116,7 @@ export async function patchRestoredWebConfigOverSsh(params: {
       const updated = applyConfigReplacements(relFile, original, {
         changedDbs,
         changedDbUsers,
+        dbCredentialsOverride: params.dbCredentialsOverride,
         sourceWebroot: webrootChanged ? cleanSourceWebroot : undefined,
         targetWebroot: webrootChanged ? cleanTargetWebroot : undefined,
       });
@@ -978,6 +1233,7 @@ export async function patchRestoredWebConfigOverSsh(params: {
     const updated = applyConfigReplacements(relFile, readRes.stdout, {
       changedDbs,
       changedDbUsers,
+      dbCredentialsOverride: params.dbCredentialsOverride,
       sourceWebroot: webrootChanged ? cleanSourceWebroot : undefined,
       targetWebroot: webrootChanged ? cleanTargetWebroot : undefined,
     });

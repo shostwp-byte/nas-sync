@@ -37,6 +37,7 @@ import {
   extractDbCredentialsFromDirectory,
   extractDbCredentialsFromRemoteWebrootOverSsh,
   patchRestoredWebConfigOverSsh,
+  type DbCredentialsOverride,
   type ExtractedWebDbConfig,
 } from './config-rewriter';
 import { streamRestorePostgresOverSsh } from './postgres-streamer';
@@ -224,6 +225,33 @@ export function isProvisionableDbUser(user: string): boolean {
   if (!clean) return false;
   if (RESERVED_MYSQL_USERS.has(clean.toLowerCase())) return false;
   return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(clean);
+}
+
+/**
+ * Xây dựng thông tin xác thực kết nối MySQL trực tiếp bằng User/Password của Database đích
+ * (dùng khi quản trị viên nhập sẵn thông tin kết nối DB đích trên DirectAdmin/cPanel để nạp nhanh không cần quyền da_admin/root).
+ */
+export function buildDirectUserMysqlCredentials(params: {
+  dbUser: string;
+  dbPassword: string;
+  dbHost?: string;
+}): MysqlAdminCredentials {
+  const cleanUser = (params.dbUser || '').trim();
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(cleanUser)) {
+    throw new Error(`Tên user database đích không hợp lệ: ${cleanUser}`);
+  }
+  const pwdBase64 = Buffer.from(params.dbPassword, 'utf8').toString('base64');
+  const cleanHost = (params.dbHost || '').trim().split(':')[0]?.trim() || '';
+  const hostExport =
+    cleanHost &&
+    cleanHost !== 'localhost' &&
+    /^[a-zA-Z0-9._-]+$/.test(cleanHost)
+      ? `; export MYSQL_HOST=${shellSingleQuote(cleanHost)}`
+      : '';
+  return {
+    user: cleanUser,
+    remoteAuthPrelude: `export MYSQL_PWD="$(printf '%s' '${pwdBase64}' | base64 -d 2>/dev/null || printf '%s' '${pwdBase64}' | openssl base64 -d -A 2>/dev/null)"${hostExport}`,
+  };
 }
 
 /**
@@ -1130,8 +1158,34 @@ export async function executeRestoreJob(jobId: number): Promise<void> {
     const effectiveDbRenameMap: Record<string, string> = {
       ...(payload.targetDbMap || {}),
     };
+    const effectiveDbUserRenameMap: Record<string, string> = {};
+    let dbCredentialsOverrideForConfig: DbCredentialsOverride | undefined;
     const provisionedDbNames = new Set<string>();
     let cachedMysqlCreds: MysqlAdminCredentials | null = null;
+
+    // Nếu quản trị viên đã nhập sẵn thông tin kết nối DB đích trên giao diện Restore (ví dụ khi Restore chéo sang DirectAdmin)
+    const suppliedCredEntries = Object.entries(
+      payload.targetDbCredentials || {}
+    ).filter(
+      ([, v]) =>
+        v &&
+        typeof v === 'object' &&
+        (String(v.dbName || '').trim() ||
+          String(v.dbUser || '').trim() ||
+          (v.dbPassword !== undefined && v.dbPassword !== ''))
+    );
+    if (suppliedCredEntries.length > 0) {
+      const firstCred = suppliedCredEntries[0][1];
+      dbCredentialsOverrideForConfig = {
+        dbName: firstCred.dbName?.trim() || undefined,
+        dbUser: firstCred.dbUser?.trim() || undefined,
+        dbPassword:
+          firstCred.dbPassword !== undefined && firstCred.dbPassword !== ''
+            ? firstCred.dbPassword
+            : undefined,
+        dbHost: firstCred.dbHost?.trim() || 'localhost',
+      };
+    }
 
     // 2. Khôi phục Database & Tự động khởi tạo User / Mapping quyền truy cập
     if (payload.mode === 'DB_ONLY' || payload.mode === 'FULL') {
@@ -1146,14 +1200,6 @@ export async function executeRestoreJob(jobId: number): Promise<void> {
           `[DB Restore] Không có file dump SQL nào trong bản sao lưu${extractedConfigs.length > 0 ? '; sẽ kiểm tra khởi tạo DB/User rỗng từ tệp cấu hình web' : ''}.`
         );
       } else {
-        const needsMysqlCreds = dbsToRestore.some(
-          (d) => !(d.engine === 'POSTGRESQL' || d.file.startsWith('pg_'))
-        );
-        if (needsMysqlCreds) {
-          cachedMysqlCreds =
-            await targetAdapter.getMysqlAdminCredentials(targetServer);
-        }
-
         for (let i = 0; i < dbsToRestore.length; i++) {
           if (isJobCancelled(jobId)) {
             throw new Error('Job khôi phục đã bị hủy bởi quản trị viên.');
@@ -1162,11 +1208,22 @@ export async function executeRestoreJob(jobId: number): Promise<void> {
           const dbInfo = dbsToRestore[i];
           const isPostgres =
             dbInfo.engine === 'POSTGRESQL' || dbInfo.file.startsWith('pg_');
+          const userSuppliedCred =
+            payload.targetDbCredentials?.[dbInfo.name] ||
+            (dbsToRestore.length === 1 && suppliedCredEntries.length === 1
+              ? suppliedCredEntries[0][1]
+              : undefined);
+
+          const rawTargetDbName =
+            userSuppliedCred?.dbName?.trim() ||
+            effectiveDbRenameMap[dbInfo.name]?.trim() ||
+            dbInfo.name;
           const targetDbName = assertSafe(
             isSafeDbName,
-            effectiveDbRenameMap[dbInfo.name]?.trim() || dbInfo.name,
+            rawTargetDbName,
             'Tên database đích'
           );
+          effectiveDbRenameMap[dbInfo.name] = targetDbName;
 
           const matchedConfig: ExtractedWebDbConfig | undefined =
             extractedConfigs.find(
@@ -1208,7 +1265,10 @@ export async function executeRestoreJob(jobId: number): Promise<void> {
 
           if (isPostgres) {
             const pgUser =
-              matchedConfig?.dbUser || dbInfo.db_user || targetUser;
+              userSuppliedCred?.dbUser?.trim() ||
+              matchedConfig?.dbUser ||
+              dbInfo.db_user ||
+              targetUser;
             appendLog(
               `[PG Stream Restore] Stream ${dbInfo.file} ➔ PostgreSQL(${targetServer.hostname}) / DB: ${targetDbName} (User: ${pgUser})`
             );
@@ -1232,29 +1292,66 @@ export async function executeRestoreJob(jobId: number): Promise<void> {
             }
           } else {
             const dbUserToProvision = (
+              userSuppliedCred?.dbUser?.trim() ||
               matchedConfig?.dbUser ||
               dbInfo.db_user ||
               ''
             ).trim();
-            const dbPasswordToProvision = matchedConfig?.dbPassword;
-            const dbHostToProvision = matchedConfig?.dbHost || 'localhost';
+            const dbPasswordToProvision =
+              userSuppliedCred?.dbPassword !== undefined &&
+              userSuppliedCred.dbPassword !== ''
+                ? userSuppliedCred.dbPassword
+                : matchedConfig?.dbPassword;
+            const dbHostToProvision =
+              userSuppliedCred?.dbHost?.trim() ||
+              matchedConfig?.dbHost ||
+              'localhost';
 
-            const provisionPlan = buildMysqlProvisionDatabaseAndUserScript({
-              creds: cachedMysqlCreds || { user: 'root' },
-              targetDbName,
-              dbUser: dbUserToProvision,
-              dbPassword: dbPasswordToProvision,
-              dbHost: dbHostToProvision,
-              panelType: targetServer.panel_type,
-              targetSystemUser: targetUser,
-            });
+            if (
+              matchedConfig?.dbUser &&
+              dbUserToProvision &&
+              matchedConfig.dbUser !== dbUserToProvision
+            ) {
+              effectiveDbUserRenameMap[matchedConfig.dbUser] =
+                dbUserToProvision;
+            }
+
+            if (userSuppliedCred) {
+              dbCredentialsOverrideForConfig = {
+                dbName: targetDbName,
+                dbUser: dbUserToProvision || undefined,
+                dbPassword:
+                  userSuppliedCred.dbPassword !== undefined &&
+                  userSuppliedCred.dbPassword !== ''
+                    ? userSuppliedCred.dbPassword
+                    : undefined,
+                dbHost: userSuppliedCred.dbHost?.trim() || undefined,
+              };
+            }
 
             appendLog(
-              `[DB Stream Restore] Stream ${dbInfo.file} ➔ MySQL(${targetServer.hostname}) / DB: ${targetDbName}`
+              `[DB Stream Restore] Stream ${dbInfo.file} ➔ MySQL(${targetServer.hostname}) / DB: ${targetDbName}${dbUserToProvision ? ` (User: ${dbUserToProvision})` : ''}`
             );
 
             if (targetServer.is_mock) {
+              const provisionPlan = buildMysqlProvisionDatabaseAndUserScript({
+                creds: { user: 'root' },
+                targetDbName,
+                dbUser: dbUserToProvision,
+                dbPassword: dbPasswordToProvision,
+                dbHost: dbHostToProvision,
+                panelType: targetServer.panel_type,
+                targetSystemUser: targetUser,
+              });
               await new Promise((r) => setTimeout(r, 450));
+              if (
+                userSuppliedCred?.dbUser?.trim() &&
+                userSuppliedCred.dbPassword
+              ) {
+                appendLog(
+                  `[DB Direct Connect] ⚡ Đã sử dụng thông tin kết nối DB đích ("${targetDbName}" / User "${userSuppliedCred.dbUser.trim()}") để nạp dữ liệu trực tiếp.`
+                );
+              }
               if (provisionPlan.provisionedUser) {
                 appendLog(
                   `[DB Provision] ✅ Đã khởi tạo MySQL User "${provisionPlan.provisionedUser}" và gán quyền (ALL PRIVILEGES) vào Database "${targetDbName}"${matchedConfig ? ` (từ ${matchedConfig.sourceFile})` : ''}.`
@@ -1264,68 +1361,140 @@ export async function executeRestoreJob(jobId: number): Promise<void> {
                 `[DB Stream Restore] ✅ Đã nạp thành công toàn bộ bảng vào database "${targetDbName}" trên ${targetServer.hostname}.`
               );
             } else {
-              const createRes = await execRemoteSSH(
-                targetServer,
-                provisionPlan.createDbCommand,
-                {
-                  zeroImpact: true,
-                  jobId,
+              // Ưu tiên 1: Nếu người dùng đã nhập sẵn thông tin kết nối DB đích (DB_NAME, DB_USER, DB_PASSWORD),
+              // thử kết nối trực tiếp vào DB đích bằng tài khoản đó để nạp thẳng dữ liệu (không cần quyền da_admin/CREATE DATABASE).
+              let streamedViaDirectUser = false;
+              if (
+                userSuppliedCred?.dbUser?.trim() &&
+                userSuppliedCred.dbPassword !== undefined &&
+                userSuppliedCred.dbPassword !== ''
+              ) {
+                try {
+                  const directCreds = buildDirectUserMysqlCredentials({
+                    dbUser: userSuppliedCred.dbUser,
+                    dbPassword: userSuppliedCred.dbPassword,
+                    dbHost: dbHostToProvision,
+                  });
+                  const probeInner = `${buildRemoteMysqlEnvPrelude(directCreds)}mysql ${buildMysqlAuthFlags(directCreds)} ${shellSingleQuote(targetDbName)} -e 'SELECT 1;' >/dev/null 2>&1`;
+                  const probeRes = await execRemoteSSH(
+                    targetServer,
+                    `bash -o pipefail -c ${shellSingleQuote(probeInner)}`,
+                    {
+                      zeroImpact: true,
+                      timeoutMs: 15000,
+                      jobId,
+                    }
+                  );
+                  if (probeRes.code === 0) {
+                    appendLog(
+                      `[DB Direct Connect] ⚡ Kết nối trực tiếp thành công vào Database "${targetDbName}" bằng User "${directCreds.user}" — nạp thẳng dữ liệu SQL tốc độ cao (bỏ qua khởi tạo Admin DB).`
+                    );
+                    await streamRestoreDatabaseOverSsh({
+                      jobId,
+                      targetServer,
+                      creds: directCreds,
+                      dumpFilePath: dumpPath,
+                      targetDbName,
+                    });
+                    streamedViaDirectUser = true;
+                    appendLog(
+                      `[DB Stream Restore] ✅ Hoàn tất nạp Database "${targetDbName}" qua kết nối trực tiếp.`
+                    );
+                  } else {
+                    appendLog(
+                      `[DB Direct Connect] Database "${targetDbName}" hoặc User "${directCreds.user}" chưa tạo sẵn trên máy chủ đích — chuyển sang tự động khởi tạo qua quyền Admin.`
+                    );
+                  }
+                } catch (directErr) {
+                  appendLog(
+                    `[DB Direct Connect] Chuyển sang khởi tạo qua quyền Admin: ${(directErr as Error).message}`
+                  );
                 }
-              );
-              if (createRes.code !== 0) {
-                throw new Error(
-                  `Không thể khởi tạo database đích "${targetDbName}": ${createRes.stderr.trim()}`
-                );
               }
 
-              if (provisionPlan.provisionUserCommand) {
-                const userRes = await execRemoteSSH(
+              // Ưu tiên 2: Khởi tạo Database + User + Password qua tài khoản quản trị MySQL của Panel (da_admin / root)
+              if (!streamedViaDirectUser) {
+                if (!cachedMysqlCreds) {
+                  cachedMysqlCreds =
+                    await targetAdapter.getMysqlAdminCredentials(targetServer);
+                }
+                const provisionPlan = buildMysqlProvisionDatabaseAndUserScript({
+                  creds: cachedMysqlCreds,
+                  targetDbName,
+                  dbUser: dbUserToProvision,
+                  dbPassword: dbPasswordToProvision,
+                  dbHost: dbHostToProvision,
+                  panelType: targetServer.panel_type,
+                  targetSystemUser: targetUser,
+                });
+
+                const createRes = await execRemoteSSH(
                   targetServer,
-                  provisionPlan.provisionUserCommand,
+                  provisionPlan.createDbCommand,
                   {
                     zeroImpact: true,
                     jobId,
                   }
                 );
-                if (userRes.code === 0) {
-                  if (provisionPlan.provisionedUser) {
-                    appendLog(
-                      `[DB Provision] ✅ Đã khởi tạo MySQL User "${provisionPlan.provisionedUser}" và gán quyền (ALL PRIVILEGES) vào Database "${targetDbName}"${matchedConfig ? ` (từ ${matchedConfig.sourceFile})` : ''}.`
-                    );
-                  }
-                } else {
-                  appendLog(
-                    `[Cảnh báo] Khởi tạo User/Grant cho Database "${targetDbName}" trả về mã ${userRes.code}: ${userRes.stderr.trim()}`
+                if (createRes.code !== 0) {
+                  const daHint =
+                    targetServer.panel_type === 'DIRECTADMIN'
+                      ? ` (Gợi ý DirectAdmin: Hãy tạo trước Database + User trên DirectAdmin và nhập thông tin kết nối DB đích tại mục Khôi phục để nạp trực tiếp)`
+                      : '';
+                  throw new Error(
+                    `Không thể khởi tạo database đích "${targetDbName}": ${createRes.stderr.trim()}${daHint}`
                   );
                 }
-              }
 
-              await streamRestoreDatabaseOverSsh({
-                jobId,
-                targetServer,
-                creds: cachedMysqlCreds!,
-                dumpFilePath: dumpPath,
-                targetDbName,
-              });
+                if (provisionPlan.provisionUserCommand) {
+                  const userRes = await execRemoteSSH(
+                    targetServer,
+                    provisionPlan.provisionUserCommand,
+                    {
+                      zeroImpact: true,
+                      jobId,
+                    }
+                  );
+                  if (userRes.code === 0) {
+                    if (provisionPlan.provisionedUser) {
+                      appendLog(
+                        `[DB Provision] ✅ Đã khởi tạo MySQL User "${provisionPlan.provisionedUser}" và gán quyền (ALL PRIVILEGES) vào Database "${targetDbName}"${matchedConfig ? ` (từ ${matchedConfig.sourceFile})` : ''}.`
+                      );
+                    }
+                  } else {
+                    appendLog(
+                      `[Cảnh báo] Khởi tạo User/Grant cho Database "${targetDbName}" trả về mã ${userRes.code}: ${userRes.stderr.trim()}`
+                    );
+                  }
+                }
 
-              await registerRestoredDatabaseInPanel({
-                targetServer,
-                creds: cachedMysqlCreds!,
-                targetUser,
-                targetDomain,
-                targetDbName,
-                dbUser:
-                  provisionPlan.provisionedUser ||
-                  dbUserToProvision ||
+                await streamRestoreDatabaseOverSsh({
+                  jobId,
+                  targetServer,
+                  creds: cachedMysqlCreds,
+                  dumpFilePath: dumpPath,
+                  targetDbName,
+                });
+
+                await registerRestoredDatabaseInPanel({
+                  targetServer,
+                  creds: cachedMysqlCreds,
                   targetUser,
-                dbPassword: dbPasswordToProvision,
-                jobId,
-                onLog: appendLog,
-              });
+                  targetDomain,
+                  targetDbName,
+                  dbUser:
+                    provisionPlan.provisionedUser ||
+                    dbUserToProvision ||
+                    targetUser,
+                  dbPassword: dbPasswordToProvision,
+                  jobId,
+                  onLog: appendLog,
+                });
 
-              appendLog(
-                `[DB Stream Restore] ✅ Hoàn tất nạp Database "${targetDbName}".`
-              );
+                appendLog(
+                  `[DB Stream Restore] ✅ Hoàn tất nạp Database "${targetDbName}".`
+                );
+              }
             }
           }
 
@@ -1423,7 +1592,10 @@ export async function executeRestoreJob(jobId: number): Promise<void> {
     }
 
     // 3. Tự động cập nhật cấu hình kết nối DB & đường dẫn Webroot khi Di chuyển Chéo (Cross-Panel Config Rewriter)
-    if (payload.autoPatchConfig && payload.mode !== 'DB_ONLY') {
+    if (
+      (payload.autoPatchConfig || suppliedCredEntries.length > 0) &&
+      (payload.mode !== 'DB_ONLY' || suppliedCredEntries.length > 0)
+    ) {
       setStep(96, 'Đang tự động hiệu chỉnh cấu hình kết nối Web / Database...');
       const patchRes = await patchRestoredWebConfigOverSsh({
         server: targetServer,
@@ -1432,6 +1604,8 @@ export async function executeRestoreJob(jobId: number): Promise<void> {
         targetWebroot: resolvedWebroot,
         sourceWebroot: item.source_webroot || '',
         dbRenameMap: effectiveDbRenameMap,
+        dbUserRenameMap: effectiveDbUserRenameMap,
+        dbCredentialsOverride: dbCredentialsOverrideForConfig,
         isMock: Boolean(targetServer.is_mock),
         mockWebrootDir: targetServer.is_mock ? mockRestoreDest : undefined,
         jobId,

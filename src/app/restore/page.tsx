@@ -17,7 +17,13 @@ import {
   Wrench,
 } from 'lucide-react';
 import { formatBytes, getPanelBadgeClass } from '@/lib/format';
-import type { BackupItem, PanelType, RestoreMode, ServerRecord } from '@/types';
+import type {
+  BackupItem,
+  PanelType,
+  RestoreMode,
+  ServerRecord,
+  TargetDatabaseConnectionInput,
+} from '@/types';
 
 interface RestorableItem extends BackupItem {
   server_hostname: string;
@@ -83,6 +89,9 @@ function RestoreContent() {
   const [targetWebrootOverride, setTargetWebrootOverride] = useState('');
   const [selectedDbs, setSelectedDbs] = useState<string[]>([]);
   const [targetDbMap, setTargetDbMap] = useState<Record<string, string>>({});
+  const [targetDbCredentials, setTargetDbCredentials] = useState<
+    Record<string, TargetDatabaseConnectionInput>
+  >({});
   const [autoPatchConfig, setAutoPatchConfig] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
@@ -95,6 +104,7 @@ function RestoreContent() {
       setTargetWebrootOverride('');
       setSelectedDbs(it.databases_list.map((d) => d.name));
       setTargetDbMap({});
+      setTargetDbCredentials({});
 
       if (
         scrollOnMobile &&
@@ -174,6 +184,26 @@ function RestoreContent() {
         }
       }
 
+      const cleanedDbCreds: Record<string, TargetDatabaseConnectionInput> = {};
+      for (const [srcDb, cred] of Object.entries(targetDbCredentials)) {
+        if (!selectedDbs.includes(srcDb)) continue;
+        const dbName = (cred.dbName || targetDbMap[srcDb] || '').trim();
+        const dbUser = (cred.dbUser || '').trim();
+        const dbPassword = cred.dbPassword || '';
+        const dbHost = (cred.dbHost || 'localhost').trim() || 'localhost';
+        if (dbName && dbName !== srcDb) {
+          cleanedDbMap[srcDb] = dbName;
+        }
+        if (dbName || dbUser || dbPassword) {
+          cleanedDbCreds[srcDb] = {
+            dbName: dbName || srcDb,
+            dbUser,
+            dbPassword: dbPassword || undefined,
+            dbHost,
+          };
+        }
+      }
+
       const resp = await fetch('/api/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -188,6 +218,8 @@ function RestoreContent() {
           selectedDatabases: selectedDbs,
           targetDbMap:
             Object.keys(cleanedDbMap).length > 0 ? cleanedDbMap : undefined,
+          targetDbCredentials:
+            Object.keys(cleanedDbCreds).length > 0 ? cleanedDbCreds : undefined,
           autoPatchConfig,
         }),
       });
@@ -379,22 +411,127 @@ function RestoreContent() {
 
                   {(mode === 'FULL' || mode === 'DB_ONLY') &&
                     selectedItem.databases_list.length > 0 && (
-                      <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
-                        <div className="font-medium text-slate-300">
-                          Chọn Database cần khôi phục & ánh xạ tên DB đích (tùy chọn):
+                      <div className="p-3.5 sm:p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-semibold text-slate-200">
+                            Chọn Database cần khôi phục &amp; Thông tin kết nối DB Đích:
+                          </div>
+                          {(targetServer?.panel_type === 'DIRECTADMIN' ||
+                            targetServer?.panel_type === 'CPANEL') && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cleanPrefix = (
+                                  targetUser || 'admin'
+                                ).replace(/[^a-zA-Z0-9]/g, '');
+                                const nextCreds: Record<
+                                  string,
+                                  TargetDatabaseConnectionInput
+                                > = { ...targetDbCredentials };
+                                const nextMap: Record<string, string> = {
+                                  ...targetDbMap,
+                                };
+                                for (const dbItem of selectedItem.databases_list) {
+                                  const rawShort = dbItem.name
+                                    .replace(/^[^_]+_/, '')
+                                    .replace(/[^a-zA-Z0-9_]/g, '')
+                                    .slice(0, 32);
+                                  const suggested = `${cleanPrefix}_${
+                                    rawShort || 'wp'
+                                  }`;
+                                  nextMap[dbItem.name] = suggested;
+                                  nextCreds[dbItem.name] = {
+                                    dbName: suggested,
+                                    dbUser:
+                                      nextCreds[dbItem.name]?.dbUser ||
+                                      suggested,
+                                    dbPassword:
+                                      nextCreds[dbItem.name]?.dbPassword || '',
+                                    dbHost:
+                                      nextCreds[dbItem.name]?.dbHost ||
+                                      'localhost',
+                                  };
+                                }
+                                setTargetDbMap(nextMap);
+                                setTargetDbCredentials(nextCreds);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-300 text-[11px] font-medium transition-colors"
+                            >
+                              ⚡ Gợi ý tiền tố {targetServer?.panel_type} (
+                              {targetUser || 'user'}_*)
+                            </button>
+                          )}
                         </div>
-                        <div className="space-y-2">
+
+                        {(targetServer?.panel_type === 'DIRECTADMIN' ||
+                          isCrossPanel) && (
+                          <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200/95 leading-relaxed">
+                            💡 <strong>Restore chéo sang DirectAdmin / Panel mới:</strong>{' '}
+                            Nhập trực tiếp <strong>DB Name</strong>,{' '}
+                            <strong>DB User</strong> và{' '}
+                            <strong>DB Password</strong> của Database đích (đã tạo
+                            trên DirectAdmin hoặc muốn khởi tạo mới). Hệ thống sẽ{' '}
+                            <strong>kết nối &amp; nạp thẳng dữ liệu SQL</strong>{' '}
+                            vào DB đích cực nhanh (tránh lỗi không tạo được CSDL)
+                            và tự động cập nhật lại đầy đủ{' '}
+                            <code className="font-mono text-cyan-300">
+                              wp-config.php
+                            </code>
+                            !
+                          </div>
+                        )}
+
+                        <div className="space-y-3">
                           {selectedItem.databases_list.map((d) => {
                             const isChecked = selectedDbs.includes(d.name);
                             const isPg =
                               d.engine === 'POSTGRESQL' ||
                               Boolean(d.file?.startsWith('pg_'));
+                            const cred = targetDbCredentials[d.name] || {
+                              dbName: targetDbMap[d.name] || '',
+                              dbUser: '',
+                              dbPassword: '',
+                              dbHost: 'localhost',
+                            };
+                            const updateCred = (
+                              patch: Partial<TargetDatabaseConnectionInput>
+                            ) => {
+                              const merged: TargetDatabaseConnectionInput = {
+                                dbName:
+                                  patch.dbName !== undefined
+                                    ? patch.dbName
+                                    : cred.dbName,
+                                dbUser:
+                                  patch.dbUser !== undefined
+                                    ? patch.dbUser
+                                    : cred.dbUser,
+                                dbPassword:
+                                  patch.dbPassword !== undefined
+                                    ? patch.dbPassword
+                                    : cred.dbPassword,
+                                dbHost:
+                                  patch.dbHost !== undefined
+                                    ? patch.dbHost
+                                    : cred.dbHost || 'localhost',
+                              };
+                              setTargetDbCredentials((prev) => ({
+                                ...prev,
+                                [d.name]: merged,
+                              }));
+                              if (patch.dbName !== undefined) {
+                                setTargetDbMap((prev) => ({
+                                  ...prev,
+                                  [d.name]: patch.dbName || '',
+                                }));
+                              }
+                            };
+
                             return (
                               <div
                                 key={d.name}
-                                className="flex flex-col sm:flex-row sm:items-center gap-2"
+                                className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2.5"
                               >
-                                <label className="inline-flex items-start sm:items-center gap-2 text-cyan-300 font-mono cursor-pointer min-w-0 sm:w-1/2 flex-wrap">
+                                <label className="inline-flex items-start sm:items-center gap-2 text-cyan-300 font-mono cursor-pointer min-w-0 flex-wrap">
                                   <input
                                     type="checkbox"
                                     checked={isChecked}
@@ -407,9 +544,14 @@ function RestoreContent() {
                                     }}
                                     className="mt-0.5 sm:mt-0 shrink-0"
                                   />
-                                  <span className="break-all">
+                                  <span className="font-semibold break-all">
                                     {d.name} ({formatBytes(d.size_bytes)})
                                   </span>
+                                  {d.db_user && (
+                                    <span className="text-[10px] text-slate-400">
+                                      • User gốc: {d.db_user}
+                                    </span>
+                                  )}
                                   {isPg ? (
                                     <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/35 text-[10px] font-sans font-semibold shrink-0">
                                       PostgreSQL
@@ -420,19 +562,72 @@ function RestoreContent() {
                                     </span>
                                   )}
                                 </label>
+
                                 {isChecked && (
-                                  <input
-                                    type="text"
-                                    value={targetDbMap[d.name] || ''}
-                                    onChange={(e) =>
-                                      setTargetDbMap((prev) => ({
-                                        ...prev,
-                                        [d.name]: e.target.value,
-                                      }))
-                                    }
-                                    placeholder={`Đích: ${d.name} (để trống nếu giữ nguyên)`}
-                                    className="w-full sm:w-1/2 min-h-[36px] bg-slate-900 border border-slate-800 focus:border-blue-500 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono outline-none"
-                                  />
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-1">
+                                        Tên Database Đích (DB_NAME)
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={cred.dbName}
+                                        onChange={(e) =>
+                                          updateCred({ dbName: e.target.value })
+                                        }
+                                        placeholder={`Mặc định: ${d.name}`}
+                                        className="w-full min-h-[36px] bg-slate-950 border border-slate-700 focus:border-blue-500 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono outline-none"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-1">
+                                        User Database Đích (DB_USER)
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={cred.dbUser}
+                                        onChange={(e) =>
+                                          updateCred({ dbUser: e.target.value })
+                                        }
+                                        placeholder={
+                                          cred.dbName ||
+                                          d.db_user ||
+                                          'Tự đọc từ wp-config.php'
+                                        }
+                                        className="w-full min-h-[36px] bg-slate-950 border border-slate-700 focus:border-blue-500 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono outline-none"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-1">
+                                        Mật khẩu DB Đích (DB_PASSWORD)
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={cred.dbPassword || ''}
+                                        onChange={(e) =>
+                                          updateCred({
+                                            dbPassword: e.target.value,
+                                          })
+                                        }
+                                        placeholder="Nhập pass DB đích (nếu đổi)"
+                                        className="w-full min-h-[36px] bg-slate-950 border border-slate-700 focus:border-blue-500 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono outline-none"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-1">
+                                        Máy chủ DB (DB_HOST)
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={cred.dbHost || 'localhost'}
+                                        onChange={(e) =>
+                                          updateCred({ dbHost: e.target.value })
+                                        }
+                                        placeholder="localhost"
+                                        className="w-full min-h-[36px] bg-slate-950 border border-slate-700 focus:border-blue-500 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono outline-none"
+                                      />
+                                    </div>
+                                  </div>
                                 )}
                               </div>
                             );
@@ -477,6 +672,7 @@ function RestoreContent() {
                       >
                         {servers.map((s) => (
                           <option key={s.id} value={s.id}>
+                            {s.group_name ? `[${s.group_name}] ` : ''}
                             {s.hostname} ({getPanelDisplayLabel(s.panel_type)}){' '}
                             {s.id === selectedItem.server_id
                               ? '— Máy chủ gốc'
