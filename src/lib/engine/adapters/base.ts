@@ -100,7 +100,7 @@ export function buildJailedRsyncPath(
     '[ "$REAL" = "$EXPECTED" ] || exit 91;',
     'cd -P -- "$EXPECTED" || exit 91;',
     '[ "$(pwd -P)" = "$EXPECTED" ] || exit 91;',
-    'case "$EXPECTED/" in /|/etc/*|/root/*|/proc/*|/sys/*|/dev/*|/boot/*|/usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/run/*|/var/lib/mysql/*|/var/lib/postgresql/*|/var/cpanel/*|/usr/local/directadmin/*|/usr/local/CyberCP/*|/usr/local/hestia/*|/home/clp/*|/www/server/panel/*) exit 91 ;; esac;',
+    'case "$EXPECTED/" in /|/etc/*|/root/*|/proc/*|/sys/*|/dev/*|/boot/*|/usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/run/*|/var/lib/mysql/*|/var/lib/postgresql/*|/var/cpanel/*|/usr/local/directadmin/*|/usr/local/CyberCP/*|/usr/local/hestia/*|/home/clp/*|/opt/spanel/*|/var/lib/spanel/*|/etc/spanel/*|/www/server/panel/*) exit 91 ;; esac;',
     execRsyncStmt,
   ].join(' ');
   return `sh -c '${script}' nas-rsync`;
@@ -197,7 +197,7 @@ export async function verifyRemoteWebrootSafety(
     fi
 
     case "$REAL/" in
-      /|/etc/*|/root/*|/proc/*|/sys/*|/dev/*|/boot/*|/usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/run/*|/var/lib/mysql/*|/var/lib/postgresql/*|/var/cpanel/*|/usr/local/directadmin/*|/usr/local/CyberCP/*|/usr/local/hestia/*|/home/clp/*|/www/server/panel/*)
+      /|/etc/*|/root/*|/proc/*|/sys/*|/dev/*|/boot/*|/usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/run/*|/var/lib/mysql/*|/var/lib/postgresql/*|/var/cpanel/*|/usr/local/directadmin/*|/usr/local/CyberCP/*|/usr/local/hestia/*|/home/clp/*|/opt/spanel/*|/var/lib/spanel/*|/etc/spanel/*|/www/server/panel/*)
         echo "ERR_JAIL|Đường dẫn webroot trỏ tới vùng hệ thống bị cấm ($REAL)"
         exit 0
         ;;

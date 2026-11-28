@@ -1491,6 +1491,34 @@ describe('8. v1.5.6 POSIX sh -n syntax validation across all 7 live Panel Adapte
                 stdout: '/home/clpuser/htdocs/cloud.vn\n',
                 stderr: '',
               };
+
+            case 'SPANEL':
+              if (remoteCommand.includes('ERR_NO_MYSQL_AUTH')) {
+                return { code: 0, stdout: 'MODE_ROOT_CNF\n', stderr: '' };
+              }
+              if (remoteCommand.includes('ERR_NO_SPANEL_DB')) {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify([
+                    {
+                      domain: 'spanel.vn',
+                      systemUser: 'spuser',
+                      webroot: '/home/spuser/spanel.vn/public_html',
+                      phpVersion: 'SPanel PHP 8.4',
+                      isSubdomain: false,
+                      databases: [
+                        { name: 'wp_spanel_vn', user: 'u_wp_spanel_vn', engine: 'MYSQL' },
+                      ],
+                    },
+                  ]),
+                  stderr: '',
+                };
+              }
+              return {
+                code: 0,
+                stdout: '/home/spuser/spanel.vn/public_html\n',
+                stderr: '',
+              };
           }
         });
 

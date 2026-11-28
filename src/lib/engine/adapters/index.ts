@@ -8,6 +8,7 @@ import { DirectAdminAdapter } from './directadmin';
 import { HestiaCpAdapter } from './hestiacp';
 import { MockPanelAdapter } from './mock';
 import { PleskAdapter } from './plesk';
+import { SPanelAdapter } from './spanel';
 
 export function getPanelAdapter(server: ServerRecord): PanelAdapter {
   if (server.is_mock) {
@@ -28,6 +29,8 @@ export function getPanelAdapter(server: ServerRecord): PanelAdapter {
       return new HestiaCpAdapter();
     case 'CLOUDPANEL':
       return new CloudPanelAdapter();
+    case 'SPANEL':
+      return new SPanelAdapter();
     default:
       return new DirectAdminAdapter();
   }

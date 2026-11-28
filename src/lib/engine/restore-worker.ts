@@ -218,6 +218,7 @@ const RESERVED_MYSQL_USERS = new Set([
   'postgres',
   'clp',
   'hestia',
+  'spanel',
 ]);
 
 export function isProvisionableDbUser(user: string): boolean {
@@ -477,6 +478,86 @@ conn.commit()
       });
       onLog(
         `[Panel Mapping] Đã đăng ký Database "${safeDb}" & User "${effectiveDbUser}" vào danh mục quản lý CyberPanel.`
+      );
+    } else if (targetServer.panel_type === 'SPANEL' && isSafeDomain(targetDomain)) {
+      const pwdHex = Buffer.from(dbPassword ?? '', 'utf8').toString('hex');
+      const pyScript = `
+import base64, hashlib, os, sqlite3, time
+db_path = None
+for cand in ('/opt/spanel/backend/spanel.db', '/opt/spanel/spanel.db', '/var/lib/spanel/spanel.db'):
+    if os.path.isfile(cand):
+        db_path = cand
+        break
+if not db_path:
+    raise SystemExit(0)
+
+pwd = bytes.fromhex('${pwdHex}').decode('utf-8')
+stored_pwd = pwd
+if pwd:
+    try:
+        from cryptography.fernet import Fernet
+        secret_key = ''
+        env_p = '/opt/spanel/backend/.env'
+        if os.path.isfile(env_p):
+            with open(env_p, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith('SECRET_KEY='):
+                        secret_key = line.split('=', 1)[1].strip().strip('"').strip("'")
+                        break
+        if secret_key:
+            fkey = base64.urlsafe_b64encode(hashlib.sha256(secret_key.encode('utf-8')).digest())
+            stored_pwd = 'fernet:' + Fernet(fkey).encrypt(pwd.encode('utf-8')).decode('utf-8')
+    except Exception:
+        pass
+
+conn = sqlite3.connect(db_path)
+cur = conn.cursor()
+wrow = cur.execute("SELECT id, owner_id FROM websites WHERE LOWER(domain)=LOWER(?) LIMIT 1", (${JSON.stringify(
+        targetDomain
+      )},)).fetchone()
+wid = int(wrow[0]) if wrow and wrow[0] else None
+oid = int(wrow[1]) if wrow and wrow[1] else None
+if oid is None:
+    urow = cur.execute("SELECT id FROM users WHERE LOWER(username)=LOWER(?) LIMIT 1", (${JSON.stringify(
+      targetUser
+    )},)).fetchone()
+    if not urow:
+        urow = cur.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1").fetchone()
+    oid = int(urow[0]) if urow and urow[0] else 1
+
+drow = cur.execute("SELECT id FROM database_accounts WHERE db_name=? LIMIT 1", (${JSON.stringify(
+        safeDb
+      )},)).fetchone()
+if drow:
+    if stored_pwd:
+        cur.execute("UPDATE database_accounts SET db_user=?, db_password=?, website_id=COALESCE(?, website_id) WHERE id=?", (${JSON.stringify(
+          effectiveDbUser
+        )}, stored_pwd, wid, drow[0]))
+    else:
+        cur.execute("UPDATE database_accounts SET db_user=?, website_id=COALESCE(?, website_id) WHERE id=?", (${JSON.stringify(
+          effectiveDbUser
+        )}, wid, drow[0]))
+else:
+    now_str = time.strftime('%Y-%m-%d %H:%M:%S')
+    cur.execute("INSERT INTO database_accounts (owner_id, website_id, db_name, db_user, db_password, size_bytes, write_locked, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?)", (oid, wid, ${JSON.stringify(
+      safeDb
+    )}, ${JSON.stringify(effectiveDbUser)}, stored_pwd or '', now_str))
+conn.commit()
+`;
+      const cmd = `
+        PY="/opt/spanel/backend/.venv/bin/python3"
+        [ ! -x "$PY" ] && PY="/opt/spanel/venv/bin/python3"
+        [ ! -x "$PY" ] && PY="python3"
+        "$PY" -c ${shellSingleQuote(pyScript)} >/dev/null 2>&1 || true
+      `;
+      await execRemoteSSH(targetServer, cmd, {
+        zeroImpact: true,
+        timeoutMs: 20000,
+        jobId,
+      });
+      onLog(
+        `[Panel Mapping] Đã đăng ký Database "${safeDb}" & User "${effectiveDbUser}" vào danh mục quản lý SPanel.`
       );
     }
   } catch {

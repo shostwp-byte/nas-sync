@@ -35,6 +35,7 @@ function buildMailboxCandidates(
       return [`/home/${systemUser}/imap/${domain}`];
     case 'CPANEL':
     case 'HESTIACP':
+    case 'SPANEL':
       return [`/home/${systemUser}/mail/${domain}`];
     case 'PLESK':
       return [`/var/qmail/mailnames/${domain}`];
@@ -86,6 +87,12 @@ function buildVhostCandidateFiles(
       ];
     case 'CLOUDPANEL':
       return [
+        `/etc/nginx/sites-enabled/${domain}.conf`,
+        `/etc/nginx/sites-available/${domain}.conf`,
+      ];
+    case 'SPANEL':
+      return [
+        `/etc/nginx/conf.d/${domain}.conf`,
         `/etc/nginx/sites-enabled/${domain}.conf`,
         `/etc/nginx/sites-available/${domain}.conf`,
       ];
@@ -593,7 +600,7 @@ export async function syncExtendedHostingExtras(params: {
                 exit 0
                 ;;
             esac
-            if [ "$PANEL" = "DIRECTADMIN" ] || [ "$PANEL" = "CPANEL" ] || [ "$PANEL" = "HESTIACP" ]; then
+            if [ "$PANEL" = "DIRECTADMIN" ] || [ "$PANEL" = "CPANEL" ] || [ "$PANEL" = "HESTIACP" ] || [ "$PANEL" = "SPANEL" ]; then
               if [ -n "$REAL_HOME" ] && [ "$REAL_HOME" != "/" ]; then
                 case "$REAL/" in
                   "$REAL_HOME/"*)

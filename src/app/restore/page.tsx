@@ -40,6 +40,7 @@ const PANEL_LABELS: Record<PanelType, string> = {
   CYBERPANEL: 'CyberPanel (OpenLiteSpeed)',
   HESTIACP: 'HestiaCP',
   CLOUDPANEL: 'CloudPanel',
+  SPANEL: 'SPanel',
 };
 
 function getPanelDisplayLabel(panel?: string): string {
@@ -67,6 +68,8 @@ function computePreviewWebroot(
       return `/home/${user}/web/${domain}/public_html`;
     case 'CLOUDPANEL':
       return `/home/${user}/htdocs/${domain}`;
+    case 'SPANEL':
+      return `/home/${user}/${domain}/public_html`;
     default:
       return `/home/${user}/domains/${domain}/public_html`;
   }
@@ -251,7 +254,7 @@ function RestoreContent() {
           </span>
         </h2>
         <p className="text-xs text-slate-400 mt-0.5">
-          Khôi phục riêng lẻ Mã nguồn, Database (MySQL / PostgreSQL) hoặc di chuyển trực tiếp Website giữa DirectAdmin, cPanel, Plesk, aaPanel, CyberPanel, HestiaCP và CloudPanel.
+          Khôi phục riêng lẻ Mã nguồn, Database (MySQL / PostgreSQL) hoặc di chuyển trực tiếp Website giữa DirectAdmin, cPanel, Plesk, aaPanel, CyberPanel, HestiaCP, CloudPanel và SPanel.
         </p>
       </div>
 

@@ -146,6 +146,8 @@ export function getPanelBadgeClass(panel?: PanelType | string): string {
       return 'bg-rose-500/15 text-rose-300 border-rose-500/30';
     case 'CLOUDPANEL':
       return 'bg-violet-500/15 text-violet-300 border-violet-500/30';
+    case 'SPANEL':
+      return 'bg-teal-500/15 text-teal-300 border-teal-500/30';
     default:
       return 'bg-slate-700/40 text-slate-300 border-slate-600';
   }

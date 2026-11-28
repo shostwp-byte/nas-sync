@@ -5,7 +5,8 @@ export type PanelType =
   | 'AAPANEL'
   | 'CYBERPANEL'
   | 'HESTIACP'
-  | 'CLOUDPANEL';
+  | 'CLOUDPANEL'
+  | 'SPANEL';
 
 export type DatabaseEngine = 'MYSQL' | 'POSTGRESQL';
 

@@ -1608,3 +1608,87 @@ $table_prefix = 'wp_';
     'wp-config.php phải cập nhật DB_HOST sang localhost'
   );
 });
+
+test('12. [SPanel Control Panel Integration] Xác thực PanelType SPANEL, SPanelAdapter, MockPanelAdapter(SPANEL), phân quyền webroot & bảo vệ tài khoản hệ thống spanel', async () => {
+  const { isValidPanelType, validateServerConnectionFields } = await import(
+    '../src/lib/engine/safe-names'
+  );
+  const { getPanelAdapter } = await import('../src/lib/engine/adapters');
+  const { SPanelAdapter } = await import('../src/lib/engine/adapters/spanel');
+  const { isProvisionableDbUser } = await import(
+    '../src/lib/engine/restore-worker'
+  );
+  const { getPanelBadgeClass } = await import('../src/lib/format');
+
+  assert.equal(isValidPanelType('SPANEL'), true);
+  assert.equal(
+    validateServerConnectionFields({
+      hostname: 'spanel-ubuntu24.example.vn',
+      ipAddress: '10.10.20.30',
+      sshUser: 'root',
+      panelType: 'SPANEL',
+      sshPort: 22,
+      bwLimitKbps: 25600,
+    }),
+    null
+  );
+
+  // User hệ thống 'spanel' của SPanel không được phép bị ghi đè mật khẩu khi provision DB user
+  assert.equal(isProvisionableDbUser('spanel'), false);
+  assert.ok(getPanelBadgeClass('SPANEL').includes('teal'));
+
+  const liveSpanelServer = {
+    id: 901,
+    hostname: 'spanel-live.example.vn',
+    ip_address: '10.10.20.31',
+    ssh_port: 22,
+    ssh_user: 'root',
+    ssh_key_path: '',
+    panel_type: 'SPANEL' as const,
+    assigned_volume_id: 1,
+    bw_limit_kbps: 0,
+    status: 'ONLINE' as const,
+    is_mock: 0,
+    last_connected_at: null,
+    notes: '',
+    created_at: new Date().toISOString(),
+  };
+
+  const liveAdapter = getPanelAdapter(liveSpanelServer);
+  assert.ok(liveAdapter instanceof SPanelAdapter);
+  assert.equal(liveAdapter.panelType, 'SPANEL');
+
+  const permCmd = liveAdapter.buildPermissionFixCommand(
+    'khach01',
+    'demo.example.vn',
+    '/home/khach01/demo.example.vn/public_html'
+  );
+  assert.ok(
+    permCmd.includes("EXPECTED='/home/khach01/demo.example.vn/public_html'") &&
+      permCmd.includes("chown -hR 'khach01:khach01' ."),
+    'Lệnh phân quyền SPanel phải ghim thư mục thực tại và chown -hR về đúng Linux user của site'
+  );
+
+  const mockSpanelServer = {
+    ...liveSpanelServer,
+    id: 902,
+    is_mock: 1,
+  };
+  const mockAdapter = getPanelAdapter(mockSpanelServer);
+  const discovered = await mockAdapter.discoverDomains(mockSpanelServer);
+  assert.ok(discovered.length >= 2);
+  assert.equal(discovered[0]?.domain, 'spanel-cloud.vn');
+  assert.equal(
+    discovered[0]?.webroot,
+    '/home/sp_cloudvn/spanel-cloud.vn/public_html'
+  );
+  const resolvedWebroot = await mockAdapter.resolveTargetWebroot(
+    mockSpanelServer,
+    'sp_cloudvn',
+    'spanel-cloud.vn'
+  );
+  assert.equal(
+    resolvedWebroot,
+    '/home/sp_cloudvn/spanel-cloud.vn/public_html'
+  );
+});

@@ -69,6 +69,7 @@ const PANEL_OPTIONS: Array<{ value: PanelType; label: string }> = [
   { value: 'CYBERPANEL', label: 'CyberPanel (OpenLiteSpeed)' },
   { value: 'HESTIACP', label: 'HestiaCP' },
   { value: 'CLOUDPANEL', label: 'CloudPanel' },
+  { value: 'SPANEL', label: 'SPanel (Ubuntu 24.04)' },
 ];
 
 const PANEL_LABELS: Record<PanelType, string> = {
@@ -79,6 +80,7 @@ const PANEL_LABELS: Record<PanelType, string> = {
   CYBERPANEL: 'CyberPanel (OpenLiteSpeed)',
   HESTIACP: 'HestiaCP',
   CLOUDPANEL: 'CloudPanel',
+  SPANEL: 'SPanel',
 };
 
 function formatTofuShort(fingerprint?: string): string {

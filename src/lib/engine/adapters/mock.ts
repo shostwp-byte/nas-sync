@@ -25,6 +25,7 @@ export class MockPanelAdapter implements PanelAdapter {
       case 'CYBERPANEL':
       case 'HESTIACP':
       case 'CLOUDPANEL':
+      case 'SPANEL':
         return { user: 'root' };
     }
   }
@@ -195,6 +196,31 @@ export class MockPanelAdapter implements PanelAdapter {
       ]);
     }
 
+    if (this.panelType === 'SPANEL') {
+      return finalizeDiscoveredDomains([
+        {
+          domain: 'spanel-cloud.vn',
+          systemUser: 'sp_cloudvn',
+          webroot: '/home/sp_cloudvn/spanel-cloud.vn/public_html',
+          phpVersion: 'SPanel PHP 8.4',
+          databases: [
+            { name: 'wp_spanel_cloud_vn', user: 'u_wp_spanel_cloud_vn', engine: 'MYSQL' },
+          ],
+        },
+        {
+          domain: 'api.spanel-cloud.vn',
+          systemUser: 'sp_cloudvn',
+          webroot: '/home/sp_cloudvn/api.spanel-cloud.vn/public_html',
+          phpVersion: 'SPanel PHP 8.4',
+          isSubdomain: true,
+          parentDomain: 'spanel-cloud.vn',
+          databases: [
+            { name: 'wp_api_spanel_cloud', user: 'u_wp_api_spanel_cloud', engine: 'MYSQL' },
+          ],
+        },
+      ]);
+    }
+
     return finalizeDiscoveredDomains([
       {
         domain: `portal-${slug}.vn`,
@@ -235,6 +261,8 @@ export class MockPanelAdapter implements PanelAdapter {
         return `/home/${systemUser}/web/${domain}/public_html`;
       case 'CLOUDPANEL':
         return `/home/${systemUser}/htdocs/${domain}`;
+      case 'SPANEL':
+        return `/home/${systemUser}/${domain}/public_html`;
     }
   }
 
@@ -249,6 +277,7 @@ export class MockPanelAdapter implements PanelAdapter {
       case 'CYBERPANEL':
       case 'HESTIACP':
       case 'CLOUDPANEL':
+      case 'SPANEL':
         return `chown -hR ${systemUser}:${systemUser} ${targetWebroot}`;
       case 'PLESK':
         return `plesk repair fs ${domain} -y`;

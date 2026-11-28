@@ -19,8 +19,8 @@
   - Chạy nguyên bản trên cả kiến trúc **`linux/amd64`** (Intel/AMD) và **`linux/arm64`** (ARMv8) không cần gắn `/var/run/docker.sock` hay chế độ `privileged`.
   - **POSIX Filesystem & Hard-Link Probe**: Tự động nhận diện loại hệ thống tệp thực tế (`ZFS`, `Btrfs`, `Ext4`, `XFS`, `FUSE`, `SMB/NFS`) và kiểm tra nguyên tử khả năng tạo POSIX Hard-Link / Symlink / quyền ghi ngay trên từng phân vùng trước khi sao lưu.
   - **Smart Multi-Volume Overflow**: Tự động chuyển hướng sang phân vùng lưu trữ kế tiếp khi chạm ngưỡng đầy (`85%`) kèm **Local Seeding** nội bộ bảo toàn chuỗi liên kết cứng.
-- **🌐 Tự động Quét 7 Control Panel & Đa Hệ Quản trị CSDL (`MySQL/MariaDB` + `PostgreSQL`)**:
-  - Hỗ trợ **DirectAdmin**, **cPanel / WHM**, **Plesk Obsidian**, **aaPanel / BT Panel**, **CyberPanel (OpenLiteSpeed)**, **HestiaCP** và **CloudPanel**: tự động khám phá toàn bộ Domain chính, Addon Domain, Subdomain, System User, PHP Version và ánh xạ chính xác cơ sở dữ liệu **MySQL/MariaDB** lẫn **PostgreSQL (`pg_dump` / `psql`)**.
+- **🌐 Tự động Quét 8 Control Panel & Đa Hệ Quản trị CSDL (`MySQL/MariaDB` + `PostgreSQL`)**:
+  - Hỗ trợ **DirectAdmin**, **cPanel / WHM**, **Plesk Obsidian**, **aaPanel / BT Panel**, **CyberPanel (OpenLiteSpeed)**, **HestiaCP**, **CloudPanel** và **SPanel (Ubuntu 24.04)**: tự động khám phá toàn bộ Domain chính, Addon Domain, Subdomain, System User, PHP Version và ánh xạ chính xác cơ sở dữ liệu **MySQL/MariaDB** lẫn **PostgreSQL (`pg_dump` / `psql`)**.
   - **Sao lưu Mở rộng Hosting**: Tùy chọn sao lưu tăng dần **Hộp thư Email (`Maildir/IMAP`)**, **Lịch Crontab của User** và **Cấu hình Webserver Vhost & SSL** vào phân vùng `system_extras/` của từng Snapshot.
   - **Chống sao lưu trùng lặp (Nested Webroot Deduplication)**: Tự động tách riêng các Subdomain nằm lồng bên trong `public_html` của domain cha và bảo vệ thư mục Subdomain khi chạy Restore domain cha.
 - **💾 Sao lưu Tăng dần Hard-Link (`rsync --link-dest`) & Zero-Temp-Disk SQL Stream**:
@@ -45,7 +45,7 @@
 flowchart LR
     subgraph Cluster["Cụm Máy chủ Hosting / VPS (Linux)"]
         P1["DirectAdmin • cPanel • Plesk"]
-        P2["aaPanel • CyberPanel • HestiaCP • CloudPanel"]
+        P2["aaPanel • CyberPanel • HestiaCP • CloudPanel • SPanel"]
     end
 
     subgraph Stack["Cụm Docker NAS-Sync (amd64 / arm64)"]

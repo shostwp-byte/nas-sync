@@ -384,7 +384,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </span>
               </h1>
               <p className="text-xs text-slate-400 hidden md:block truncate">
-                DirectAdmin • cPanel • Plesk • aaPanel • CyberPanel • HestiaCP • CloudPanel ➔ Multi-NAS &amp; Docker Storage
+                DirectAdmin • cPanel • Plesk • aaPanel • CyberPanel • HestiaCP • CloudPanel • SPanel ➔ Multi-NAS &amp; Docker Storage
               </p>
             </div>
           </div>

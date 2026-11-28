@@ -71,9 +71,9 @@ flowchart TD
 - `src/lib/ssh.ts`: Thực thi SSH an toàn với cơ chế ghim khóa định danh máy chủ **SSH TOFU (Trust On First Use)** lưu trong `known_hosts` riêng, bọc tiến trình bằng `nice -n 19 ionice -c 3` (Zero-Impact), và phân loại chính xác mã lỗi mạng (`exit code 255`) để quyết định Auto-Resume.
 
 ### 2.2. Lõi Engine Sao lưu, Khôi phục & Đa Panel (`src/lib/engine/`)
-- **Bộ chuyển đổi 7 Hosting Control Panel (`src/lib/engine/adapters/`)**:
+- **Bộ chuyển đổi 8 Hosting Control Panel (`src/lib/engine/adapters/`)**:
   - `base.ts`: Giao diện chuẩn `PanelAdapter`, hàm kiểm tra đường dẫn thực tế chống tấn công Symlink/TOCTOU (`verifyRemoteWebrootSafety`), tạo câu lệnh `--rsync-path` ghim inode (`buildJailedRsyncPath`).
-  - `directadmin.ts`, `cpanel.ts`, `plesk.ts`, `aapanel.ts`, `cyberpanel.ts`, `hestiacp.ts`, `cloudpanel.ts`: Tự động khám phá Domain, Subdomain, System User, Webroot và danh sách Database mà không cần nhập thủ công.
+  - `directadmin.ts`, `cpanel.ts`, `plesk.ts`, `aapanel.ts`, `cyberpanel.ts`, `hestiacp.ts`, `cloudpanel.ts`, `spanel.ts`: Tự động khám phá Domain, Subdomain, System User, Webroot và danh sách Database mà không cần nhập thủ công.
 - **Tiến trình Sao lưu (`backup-worker.ts`)**:
   - Điều phối chu trình: Kiểm tra SSH TOFU ➔ Chọn Volume lưu trữ ➔ Quét Domain/DB ➔ Kéo mã nguồn qua `rsync-runner.ts` (`--link-dest`) ➔ Đọc bổ sung `wp-config.php`/`.env` để lấy chính xác `DB_USER` và DB chưa có tiền tố ➔ Stream MySQL qua `mysql-streamer.ts` / PostgreSQL qua `postgres-streamer.ts` ➔ Sao lưu mở rộng (Mail/Cron/Vhost) qua `extended-hosting-backup.ts` ➔ Atomic Commit thư mục Snapshot ➔ Kiểm định SQL Sandbox qua `sandbox-verifier.ts` ➔ Khóa WORM qua `worm-snapshot.ts` ➔ Đẩy Offsite Cloud qua `offsite-cloud.ts`.
 - **Tiến trình Khôi phục 1-Click & Di chuyển Chéo (`restore-worker.ts` & `config-rewriter.ts`)**:
