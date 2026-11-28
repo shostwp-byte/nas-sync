@@ -45,13 +45,17 @@ export interface GitHubReleaseAsset {
   browser_download_url?: string;
   url?: string;
   size?: number;
+  updated_at?: string;
+  created_at?: string;
 }
 
 interface GitHubReleaseResponse {
   tag_name?: string;
+  target_commitish?: string;
   name?: string;
   body?: string;
   published_at?: string;
+  updated_at?: string;
   assets?: GitHubReleaseAsset[];
 }
 
@@ -527,7 +531,8 @@ export async function checkGitHubUpdate(): Promise<SystemUpdateInfo> {
     const releaseRes = await releasePromise;
     if (releaseRes.ok) {
       const relJson = (await releaseRes.json()) as GitHubReleaseResponse;
-      const relVer = (relJson.tag_name || '').replace(/^v/i, '');
+      const relTag = (relJson.tag_name || '').trim();
+      const relVer = relTag.replace(/^v/i, '');
       if (relVer && compareSemver(relVer, local.version) >= 0) {
         latestVersion = relVer;
       }
@@ -535,18 +540,75 @@ export async function checkGitHubUpdate(): Promise<SystemUpdateInfo> {
       if (relJson.published_at) latestPublishedAt = relJson.published_at;
       if (relJson.body) changelog = relJson.body;
 
-      if (relVer && findPrebuiltAssets(relJson.assets)) {
+      const prebuiltAssets = relVer ? findPrebuiltAssets(relJson.assets) : null;
+      if (prebuiltAssets) {
         prebuiltAvailable = true;
+        const assetUpdatedAt =
+          prebuiltAssets.tarAsset.updated_at ||
+          prebuiltAssets.tarAsset.created_at ||
+          relJson.updated_at;
+        if (
+          assetUpdatedAt &&
+          (!latestPublishedAt ||
+            Date.parse(assetUpdatedAt) > Date.parse(latestPublishedAt))
+        ) {
+          latestPublishedAt = assetUpdatedAt;
+        }
       } else if (relVer && compareSemver(relVer, local.version) > 0) {
         unsignedReleaseWarning = `Bản phát hành v${relVer} trên GitHub chưa đính kèm đầy đủ chữ ký số Ed25519 (.sig) nên bị chặn cập nhật tự động để bảo vệ NAS.`;
+      }
+
+      // Truy vấn thêm mã commit thực tế của tag phát hành để phát hiện bản cập nhật cùng số hiệu version (hotfix trên cùng tag)
+      const commitRef = relTag || relJson.target_commitish || GITHUB_BRANCH;
+      try {
+        const tagCommitRes = await fetch(
+          `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/commits/${encodeURIComponent(
+            commitRef
+          )}`,
+          { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' }
+        );
+        if (tagCommitRes.ok) {
+          const tagCommitJson = (await tagCommitRes.json()) as {
+            sha?: string;
+            commit?: {
+              message?: string;
+              committer?: { date?: string };
+            };
+          };
+          if (tagCommitJson.sha) {
+            latestCommit = tagCommitJson.sha;
+          }
+          if (tagCommitJson.commit?.message) {
+            const firstLine = tagCommitJson.commit.message
+              .split(/\r?\n/)[0]
+              ?.trim();
+            if (firstLine && !changelog.includes(firstLine)) {
+              changelog = changelog
+                ? `Commit mới nhất (${(tagCommitJson.sha || '').slice(
+                    0,
+                    7
+                  )}): ${firstLine}\n\n${changelog}`
+                : tagCommitJson.commit.message;
+            }
+          }
+        }
+      } catch {
+        // Ignore commit lookup error if rate-limited
       }
     }
   } catch {
     // Keep local version info when GitHub API is unreachable
   }
 
+  const versionIsNewer = compareSemver(latestVersion, local.version) > 0;
+  const sameVersionNewerCommit =
+    compareSemver(latestVersion, local.version) === 0 &&
+    Boolean(local.commit) &&
+    Boolean(latestCommit) &&
+    local.commit!.slice(0, 7).toLowerCase() !==
+      latestCommit!.slice(0, 7).toLowerCase();
   const hasSignedNewerRelease =
-    compareSemver(latestVersion, local.version) > 0 && prebuiltAvailable;
+    prebuiltAvailable && (versionIsNewer || sameVersionNewerCommit);
 
   return {
     repoUrl: GITHUB_REPO_URL,
