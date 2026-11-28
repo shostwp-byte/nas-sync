@@ -163,8 +163,25 @@ else
     DOWNLOAD_BASE="${NAS_SYNC_RELEASE_BASE_URL_OVERRIDE%/}"
   else
     echo "🔍 Đang truy vấn phiên bản Release chính thức mới nhất từ GitHub..."
-    REL_JSON=$(curl -fsSL "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest")
-    LATEST_TAG=$(printf '%s' "$REL_JSON" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
+    LATEST_TAG=""
+    # Ưu tiên phân giải tag qua HTTP 302 Redirect của github.com/releases/latest (không bị giới hạn 60 req/giờ của api.github.com)
+    EFFECTIVE_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest" 2>/dev/null || true)
+    if printf '%s' "$EFFECTIVE_URL" | grep -q '/releases/tag/'; then
+      LATEST_TAG=$(printf '%s' "$EFFECTIVE_URL" | sed -E 's|.*/releases/tag/([^/?#]+).*|\1|' | tr -d '\r\n ')
+    fi
+    # Dự phòng 2: Phân giải tag mới nhất qua giao thức Git Smart HTTP info/refs (không qua api.github.com)
+    if [ -z "$LATEST_TAG" ]; then
+      LATEST_TAG=$(curl -fsSL "https://github.com/${REPO_OWNER}/${REPO_NAME}/info/refs?service=git-upload-pack" 2>/dev/null \
+        | grep -Eo 'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+' \
+        | sed 's|refs/tags/||' \
+        | sort -V \
+        | tail -n 1 || true)
+    fi
+    # Dự phòng 3: Truy vấn api.github.com nếu các kênh trên bị chặn bởi proxy
+    if [ -z "$LATEST_TAG" ]; then
+      REL_JSON=$(curl -fsSL "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest" 2>/dev/null || true)
+      LATEST_TAG=$(printf '%s' "$REL_JSON" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
+    fi
     DOWNLOAD_BASE="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${LATEST_TAG}"
   fi
 

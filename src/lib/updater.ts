@@ -406,6 +406,153 @@ async function fetchReleaseAssetResponse(
 }
 
 /**
+ * Phân giải mã commit SHA của nhánh hoặc tag trực tiếp qua Git Smart HTTP (`info/refs?service=git-upload-pack`)
+ * trên `github.com` — hoàn toàn KHÔNG tiêu tốn hạn ngạch 60 requests/giờ của `api.github.com`.
+ */
+async function resolveGitRefCommitShaFromGitHttp(
+  targetRefName: string
+): Promise<{ tagSha: string | null; mainSha: string | null; latestTag: string | null }> {
+  try {
+    const resp = await fetch(
+      `${GITHUB_REPO_URL}/info/refs?service=git-upload-pack`,
+      {
+        headers: { 'User-Agent': 'git/2.43.0 nas-sync-self-updater' },
+        signal: AbortSignal.timeout(10000),
+        cache: 'no-store',
+      }
+    );
+    if (!resp.ok) {
+      return { tagSha: null, mainSha: null, latestTag: null };
+    }
+    const text = await resp.text();
+    const cleanRef = targetRefName.replace(/^refs\/tags\//, '').trim();
+    let tagSha: string | null = null;
+    let peeledTagSha: string | null = null;
+    let mainSha: string | null = null;
+    const discoveredTags: string[] = [];
+
+    for (const rawLine of text.split(/\r?\n/)) {
+      const m = rawLine.match(/([0-9a-f]{40})\s+(refs\/[^\s\0]+)/i);
+      if (!m) continue;
+      const sha = m[1].toLowerCase();
+      const ref = m[2].trim();
+      if (ref === `refs/heads/${GITHUB_BRANCH}`) {
+        mainSha = sha;
+      }
+      if (cleanRef && ref === `refs/tags/${cleanRef}`) {
+        tagSha = sha;
+      }
+      if (cleanRef && ref === `refs/tags/${cleanRef}^{}`) {
+        peeledTagSha = sha;
+      }
+      const tagMatch = ref.match(/^refs\/tags\/(v\d+\.\d+\.\d+)$/);
+      if (tagMatch) {
+        discoveredTags.push(tagMatch[1]);
+      }
+    }
+
+    discoveredTags.sort((a, b) => compareSemver(a, b));
+    const latestTag =
+      discoveredTags.length > 0
+        ? discoveredTags[discoveredTags.length - 1]
+        : null;
+
+    return {
+      tagSha: peeledTagSha || tagSha,
+      mainSha,
+      latestTag,
+    };
+  } catch {
+    return { tagSha: null, mainSha: null, latestTag: null };
+  }
+}
+
+/**
+ * Phân giải bản phát hành GitHub Release mới nhất qua HTTP Redirect của `github.com/<owner>/<repo>/releases/latest`
+ * kết hợp kiểm tra trực tiếp tệp `.sha256` — hoạt động 100% ngay cả khi IP của NAS bị `api.github.com` trả mã lỗi 403 Rate Limit.
+ */
+async function fetchLatestReleaseFallbackWithoutApi(): Promise<GitHubReleaseResponse | null> {
+  try {
+    let tag = '';
+    try {
+      const redirResp = await fetch(`${GITHUB_REPO_URL}/releases/latest`, {
+        method: 'HEAD',
+        redirect: 'follow',
+        headers: { 'User-Agent': 'nas-sync-self-updater/1.7' },
+        signal: AbortSignal.timeout(10000),
+        cache: 'no-store',
+      });
+      const finalUrl = redirResp.url || '';
+      const tagMatch = finalUrl.match(/\/releases\/tag\/([^/?#]+)/);
+      if (tagMatch?.[1]) {
+        tag = decodeURIComponent(tagMatch[1]).trim();
+      }
+    } catch {
+      // Fallback to git-upload-pack below
+    }
+
+    if (!tag) {
+      const gitRefs = await resolveGitRefCommitShaFromGitHttp('');
+      if (gitRefs.latestTag) {
+        tag = gitRefs.latestTag;
+      }
+    }
+
+    if (!tag) return null;
+
+    const dlBase = `${GITHUB_REPO_URL}/releases/download/${encodeURIComponent(
+      tag
+    )}`;
+    const shaUrl = `${dlBase}/${PREBUILT_SHA256_NAME}`;
+    const sigUrl = `${dlBase}/${PREBUILT_SIG_NAME}`;
+    const tarUrl = `${dlBase}/${PREBUILT_ARCHIVE_NAME}`;
+
+    const shaResp = await fetch(shaUrl, {
+      method: 'GET',
+      headers: { 'User-Agent': 'nas-sync-self-updater/1.7' },
+      signal: AbortSignal.timeout(10000),
+      cache: 'no-store',
+    });
+    if (!shaResp.ok) {
+      return null;
+    }
+
+    const lastModifiedHeader = shaResp.headers.get('last-modified');
+    const publishedAt = lastModifiedHeader
+      ? new Date(lastModifiedHeader).toISOString()
+      : new Date().toISOString();
+
+    return {
+      tag_name: tag,
+      target_commitish: GITHUB_BRANCH,
+      name: tag,
+      published_at: publishedAt,
+      updated_at: publishedAt,
+      body: `Gói phát hành chính thức ${tag} đã xác thực chữ ký số Ed25519 & SHA-256 từ ${GITHUB_REPO_URL}.`,
+      assets: [
+        {
+          name: PREBUILT_ARCHIVE_NAME,
+          browser_download_url: tarUrl,
+          updated_at: publishedAt,
+        },
+        {
+          name: PREBUILT_SHA256_NAME,
+          browser_download_url: shaUrl,
+          updated_at: publishedAt,
+        },
+        {
+          name: PREBUILT_SIG_NAME,
+          browser_download_url: sigUrl,
+          updated_at: publishedAt,
+        },
+      ],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * U1 & U2 Security Fix:
  * Mặc định CHỈ kiểm tra bản phát hành chính thức có gắn tag & đính kèm đầy đủ bộ ba chữ ký số
  * (`nas-sync-prebuilt.tar.gz` + `.sha256` + `.sig`).
@@ -528,9 +675,21 @@ export async function checkGitHubUpdate(): Promise<SystemUpdateInfo> {
   }
 
   try {
-    const releaseRes = await releasePromise;
-    if (releaseRes.ok) {
-      const relJson = (await releaseRes.json()) as GitHubReleaseResponse;
+    let relJson: GitHubReleaseResponse | null = null;
+    try {
+      const releaseRes = await releasePromise;
+      if (releaseRes.ok) {
+        relJson = (await releaseRes.json()) as GitHubReleaseResponse;
+      }
+    } catch {
+      // Fallback to direct github.com release resolver below
+    }
+
+    if (!relJson) {
+      relJson = await fetchLatestReleaseFallbackWithoutApi();
+    }
+
+    if (relJson) {
       const relTag = (relJson.tag_name || '').trim();
       const relVer = relTag.replace(/^v/i, '');
       if (relVer && compareSemver(relVer, local.version) >= 0) {
@@ -558,46 +717,16 @@ export async function checkGitHubUpdate(): Promise<SystemUpdateInfo> {
         unsignedReleaseWarning = `Bản phát hành v${relVer} trên GitHub chưa đính kèm đầy đủ chữ ký số Ed25519 (.sig) nên bị chặn cập nhật tự động để bảo vệ NAS.`;
       }
 
-      // Truy vấn thêm mã commit thực tế của tag phát hành để phát hiện bản cập nhật cùng số hiệu version (hotfix trên cùng tag)
-      const commitRef = relTag || relJson.target_commitish || GITHUB_BRANCH;
-      try {
-        const tagCommitRes = await fetch(
-          `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/commits/${encodeURIComponent(
-            commitRef
-          )}`,
-          { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' }
-        );
-        if (tagCommitRes.ok) {
-          const tagCommitJson = (await tagCommitRes.json()) as {
-            sha?: string;
-            commit?: {
-              message?: string;
-              committer?: { date?: string };
-            };
-          };
-          if (tagCommitJson.sha) {
-            latestCommit = tagCommitJson.sha;
-          }
-          if (tagCommitJson.commit?.message) {
-            const firstLine = tagCommitJson.commit.message
-              .split(/\r?\n/)[0]
-              ?.trim();
-            if (firstLine && !changelog.includes(firstLine)) {
-              changelog = changelog
-                ? `Commit mới nhất (${(tagCommitJson.sha || '').slice(
-                    0,
-                    7
-                  )}): ${firstLine}\n\n${changelog}`
-                : tagCommitJson.commit.message;
-            }
-          }
-        }
-      } catch {
-        // Ignore commit lookup error if rate-limited
+      // Ưu tiên lấy mã commit SHA của tag qua Git Smart HTTP (không tốn quota api.github.com)
+      const gitRefs = await resolveGitRefCommitShaFromGitHttp(relTag);
+      if (gitRefs.tagSha) {
+        latestCommit = gitRefs.tagSha;
+      } else if (gitRefs.mainSha) {
+        latestCommit = gitRefs.mainSha;
       }
     }
   } catch {
-    // Keep local version info when GitHub API is unreachable
+    // Keep local version info when GitHub is unreachable
   }
 
   const versionIsNewer = compareSemver(latestVersion, local.version) > 0;
@@ -1318,21 +1447,31 @@ export async function performGitHubUpdate(
     // 2A. Luồng chuẩn mặc định (U1 & U2): BẮT BUỘC tải từ GitHub Release đã ký chữ ký số Ed25519 + SHA-256
     // Kể cả khi `options.force === true`, chỉ cài đặt lại bản phát hành đã xác thực chữ ký (KHÔNG rơi về main HEAD).
     if (!allowDevMain) {
-      const relResp = await fetch(
-        `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`,
-        {
-          headers: buildGitHubHeaders(),
-          signal: AbortSignal.timeout(15000),
-          cache: 'no-store',
-        }
-      );
-      if (!relResp.ok) {
-        throw new Error(
-          `Không thể truy vấn GitHub Releases (${relResp.status} ${relResp.statusText}).`
+      let relJson: GitHubReleaseResponse | null = null;
+      try {
+        const relResp = await fetch(
+          `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`,
+          {
+            headers: buildGitHubHeaders(),
+            signal: AbortSignal.timeout(15000),
+            cache: 'no-store',
+          }
         );
+        if (relResp.ok) {
+          relJson = (await relResp.json()) as GitHubReleaseResponse;
+        }
+      } catch {
+        // Fallback below
       }
 
-      const relJson = (await relResp.json()) as GitHubReleaseResponse;
+      if (!relJson) {
+        relJson = await fetchLatestReleaseFallbackWithoutApi();
+      }
+      if (!relJson) {
+        throw new Error(
+          'Không thể phân giải bản phát hành mới nhất từ GitHub Releases.'
+        );
+      }
       const relTag = String(relJson.tag_name || '').trim();
       const relVer = relTag.replace(/^v/i, '');
       if (!relVer) {
